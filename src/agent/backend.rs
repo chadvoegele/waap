@@ -5,7 +5,7 @@ use std::process::{ExitCode, ExitStatus};
 use super::commands::Command;
 #[cfg(test)]
 use super::commands::CommandError;
-use super::{claude::ClaudeBackend, codex::CodexBackend, opencode::OpencodeBackend};
+use super::{claude::ClaudeBackend, codex::CodexBackend, opencode::OpencodeBackend, AgentSystem};
 use std::future::Future;
 use tokio::sync::mpsc::Receiver;
 
@@ -101,6 +101,12 @@ pub(super) struct AbortContext<'a> {
     pub(super) session_id: Option<&'a str>,
     pub(super) agent_id: &'a str,
     pub(super) control_root: &'a io::Result<crate::root::ControlRoot>,
+}
+
+impl AgentSystem {
+    pub(super) fn supports_resume(&self) -> bool {
+        matches!(self, Self::Pi)
+    }
 }
 
 pub(super) enum Backend {

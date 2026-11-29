@@ -69,7 +69,7 @@ fn decide_and_claim(root: &Path, id: &str, delivery: Delivery) -> io::Result<Rou
             "agent {id} has no registered system; register a new agent"
         ))
     })?;
-    if metadata.session_id.is_some() && *system != AgentSystem::Pi {
+    if metadata.session_id.is_some() && !system.supports_resume() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
