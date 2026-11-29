@@ -45,7 +45,7 @@ enum Route {
     },
 }
 
-fn decide_and_claim(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> {
+fn route_prompt(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> {
     let _lock = crate::state::StateLock::acquire(root)?;
     let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
@@ -95,7 +95,7 @@ pub(crate) fn prompt_agent(
     delivery: Delivery,
     text: &str,
 ) -> io::Result<ExitCode> {
-    match decide_and_claim(root, agent_id, delivery)? {
+    match route_prompt(root, agent_id, delivery)? {
         Route::Steer => {
             super::steer::steer_agent(control, agent_id, text)?;
             super::steer::print_steering_report(output, agent_id);
@@ -317,7 +317,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{decide_and_claim, prompt_agent, read_prompt, update_agent_session, Route};
+    use super::{prompt_agent, read_prompt, route_prompt, update_agent_session, Route};
     use crate::agent::backend::{fake::FakeBackend, Backend, RunOutcome, StartContext};
     use crate::agent::control::SocketPath;
     use crate::agent::{
@@ -340,7 +340,7 @@ mod tests {
     ) -> std::io::Result<ExitCode> {
         let route = {
             let _lock = CODEX_ENV_LOCK.lock().unwrap();
-            decide_and_claim(root, id, Delivery::Start)?
+            route_prompt(root, id, Delivery::Start)?
         };
         let Route::Start { session_id, .. } = route else {
             unreachable!()
@@ -550,7 +550,7 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "running");
 
-        let error = decide_and_claim(dir.path(), agent_id, Delivery::Start)
+        let error = route_prompt(dir.path(), agent_id, Delivery::Start)
             .err()
             .unwrap();
 
@@ -1152,7 +1152,7 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "ready");
         assert!(matches!(
-            decide_and_claim(dir.path(), agent_id, Delivery::Start).unwrap(),
+            route_prompt(dir.path(), agent_id, Delivery::Start).unwrap(),
             Route::Start { .. }
         ));
         assert_eq!(
@@ -1524,7 +1524,7 @@ mod tests {
                 .unwrap();
                 let path = agent_path(dir.path(), id);
                 let before = std::fs::read(&path).unwrap();
-                let route = decide_and_claim(dir.path(), id, delivery);
+                let route = route_prompt(dir.path(), id, delivery);
                 match route {
                     Ok(Route::Start { session_id, .. }) => {
                         assert_eq!(expected, "start");
