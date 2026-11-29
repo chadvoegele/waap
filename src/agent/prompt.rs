@@ -2,10 +2,9 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::backend::StartContext;
+use super::backend::{Backend, StartContext};
 use super::{
-    load_agent_metadata, transition_agent_status, write_agent_record, AgentRunOptions, AgentStatus,
-    AgentSystem,
+    load_agent_metadata, transition_agent_status, write_agent_record, AgentStatus, AgentSystem,
 };
 use crate::cli::{Delivery, OutputFormat};
 use crate::root::ControlRoot;
@@ -34,20 +33,15 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-pub(super) enum Route<B> {
+pub(super) enum Route {
     Steer,
     Start {
-        backend: B,
+        backend: Box<Backend>,
         session_id: Option<String>,
     },
 }
 
-pub(super) fn decide_and_claim<B>(
-    root: &Path,
-    id: &str,
-    delivery: Delivery,
-    configure: impl FnOnce(&AgentSystem, &AgentRunOptions) -> io::Result<B>,
-) -> io::Result<Route<B>> {
+pub(super) fn decide_and_claim(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> {
     let _lock = crate::state::StateLock::acquire(root)?;
     let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
@@ -80,10 +74,10 @@ pub(super) fn decide_and_claim<B>(
             ),
         ));
     }
-    let backend = configure(system, &metadata.options)?;
+    let backend = system.backend(Some(&metadata.options))?;
     write_agent_record(root, id, &metadata)?;
     Ok(Route::Start {
-        backend,
+        backend: Box::new(backend),
         session_id: metadata.session_id,
     })
 }
@@ -91,17 +85,15 @@ pub(super) fn decide_and_claim<B>(
 pub(crate) fn prompt_agent(
     repository_root: &Path,
     root: &Path,
-    control: impl FnOnce() -> io::Result<ControlRoot>,
+    control: io::Result<ControlRoot>,
     output: &OutputFormat,
     agent_id: &str,
     delivery: Delivery,
     text: &str,
 ) -> io::Result<ExitCode> {
-    match decide_and_claim(root, agent_id, delivery, |system, options| {
-        system.backend(Some(options))
-    })? {
+    match decide_and_claim(root, agent_id, delivery)? {
         Route::Steer => {
-            super::steer::steer_agent(control(), agent_id, text)?;
+            super::steer::steer_agent(control, agent_id, text)?;
             super::steer::print_steering_report(output, agent_id);
             Ok(ExitCode::SUCCESS)
         }
@@ -110,7 +102,7 @@ pub(crate) fn prompt_agent(
             session_id,
         } => super::run::own_turn(
             root,
-            control(),
+            control,
             output,
             StartContext {
                 agent_id,
@@ -126,6 +118,7 @@ pub(crate) fn prompt_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentRunOptions, PI_ENV_LOCK};
 
     #[test]
     fn input_is_validated_without_trimming_or_falling_back() {
@@ -161,38 +154,34 @@ mod tests {
         let socket = super::super::control::SocketPath::for_agent(&control, id).unwrap();
         std::fs::create_dir_all(socket.as_path().parent().unwrap()).unwrap();
         let old = UnixListener::bind(socket.as_path()).unwrap();
-        let mut receiver = None;
-        let replace_owner = || {
-            std::fs::remove_file(socket.as_path())?;
-            let listener = UnixListener::bind(socket.as_path())?;
-            receiver = Some(std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], "steer");
-                assert_eq!(request["prompt"], "new owner");
-                let reply = serde_json::json!({
-                    "version": 1, "request_id": request["request_id"], "accepted": true
-                });
-                writeln!(stream, "{reply}").unwrap();
-            }));
-            Ok(control)
-        };
+        std::fs::remove_file(socket.as_path()).unwrap();
+        let listener = UnixListener::bind(socket.as_path()).unwrap();
+        let receiver = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "steer");
+            assert_eq!(request["prompt"], "new owner");
+            let reply = serde_json::json!({
+                "version": 1, "request_id": request["request_id"], "accepted": true
+            });
+            writeln!(stream, "{reply}").unwrap();
+        });
         let code = prompt_agent(
             repo.path(),
             root.path(),
-            replace_owner,
+            Ok(control),
             &OutputFormat::Json,
             id,
             Delivery::Asap,
             "new owner",
         )
         .unwrap();
-        receiver.unwrap().join().unwrap();
+        receiver.join().unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         old.set_nonblocking(true).unwrap();
         assert_eq!(old.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -202,6 +191,7 @@ mod tests {
     fn delivery_matrix_changes_state_only_for_starts() {
         use AgentStatus::*;
         use Delivery::*;
+        let _lock = PI_ENV_LOCK.lock().unwrap();
         for (status, routes) in [
             (Ready, ["start", "reject", "start"]),
             (Running, ["reject", "steer", "steer"]),
@@ -228,10 +218,7 @@ mod tests {
                 .unwrap();
                 let path = super::super::agent_path(dir.path(), id);
                 let before = std::fs::read(&path).unwrap();
-                let route = decide_and_claim(dir.path(), id, delivery, |_, _| {
-                    assert_eq!(expected, "start");
-                    Ok(())
-                });
+                let route = decide_and_claim(dir.path(), id, delivery);
                 match route {
                     Ok(Route::Start { session_id, .. }) => {
                         assert_eq!(expected, "start");

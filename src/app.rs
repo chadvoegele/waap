@@ -122,7 +122,7 @@ pub(crate) fn run() -> ExitCode {
                 match prompt_agent(
                     repository_root,
                     waap_root,
-                    || find_control_root(repository_root),
+                    find_control_root(repository_root),
                     &cli.output_format,
                     &agent_id,
                     delivery,

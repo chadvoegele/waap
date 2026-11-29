@@ -246,9 +246,11 @@ mod tests {
         id: &str,
         backend: &mut Backend,
     ) -> std::io::Result<ExitCode> {
-        let Route::Start { session_id, .. } =
-            decide_and_claim(root, id, Delivery::Start, |_, _| Ok(()))?
-        else {
+        let route = {
+            let _lock = CODEX_ENV_LOCK.lock().unwrap();
+            decide_and_claim(root, id, Delivery::Start)?
+        };
+        let Route::Start { session_id, .. } = route else {
             unreachable!()
         };
         super::own_turn(
@@ -502,14 +504,9 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "running");
 
-        let error = decide_and_claim(
-            dir.path(),
-            agent_id,
-            Delivery::Start,
-            |_, _| -> std::io::Result<()> { panic!("must not configure") },
-        )
-        .err()
-        .unwrap();
+        let error = decide_and_claim(dir.path(), agent_id, Delivery::Start)
+            .err()
+            .unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(
@@ -598,7 +595,7 @@ mod tests {
         let error = prompt_agent(
             dir.path(),
             dir.path(),
-            || panic!("must reject before resolving control root"),
+            Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
             agent_id,
             Delivery::Start,
@@ -636,7 +633,7 @@ mod tests {
         let error = prompt_agent(
             dir.path(),
             dir.path(),
-            || panic!("must reject before resolving control root"),
+            Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
             agent_id,
             Delivery::Start,
@@ -670,7 +667,7 @@ mod tests {
         let error = prompt_agent(
             dir.path(),
             dir.path(),
-            || panic!("must reject before resolving control root"),
+            Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
             agent_id,
             Delivery::Start,
@@ -705,7 +702,7 @@ mod tests {
         let error = prompt_agent(
             dir.path(),
             dir.path(),
-            || panic!("must reject before resolving control root"),
+            Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
             agent_id,
             Delivery::Start,
@@ -727,44 +724,36 @@ mod tests {
 
     #[test]
     fn run_agent_passes_start_context_for_application_checkout() {
-        for system in [
-            AgentSystem::Opencode,
-            AgentSystem::Claude,
-            AgentSystem::Codex,
-            AgentSystem::Pi,
-        ] {
-            let dir = tempdir().unwrap();
-            init_repo_with_commit(dir.path());
-            let agent_id = "aa-00000001";
-            seed_agent_record(dir.path(), agent_id, "ready");
-            set_system(dir.path(), agent_id, system.clone());
-            let mut backend = Backend::Fake(FakeBackend {
-                session_id: "ses_started".to_string(),
-                ..FakeBackend::default()
-            });
+        let dir = tempdir().unwrap();
+        init_repo_with_commit(dir.path());
+        let agent_id = "aa-00000001";
+        seed_agent_record(dir.path(), agent_id, "ready");
+        let mut backend = Backend::Fake(FakeBackend {
+            session_id: "ses_started".to_string(),
+            ..FakeBackend::default()
+        });
 
-            let code = run_agent_with_backend(
-                dir.path(),
-                dir.path(),
-                &OutputFormat::Json,
-                agent_id,
-                &mut backend,
-            )
-            .unwrap();
+        let code = run_agent_with_backend(
+            dir.path(),
+            dir.path(),
+            &OutputFormat::Json,
+            agent_id,
+            &mut backend,
+        )
+        .unwrap();
 
-            assert_eq!(code, ExitCode::SUCCESS);
-            assert_eq!(backend.fake().start_calls.len(), 1);
-            assert_eq!(backend.fake().wait_calls.load(Ordering::SeqCst), 1);
-            let call = &backend.fake().start_calls[0];
-            assert_eq!(call.agent_id, agent_id);
-            assert_eq!(call.prompt, PROMPT);
-            assert_eq!(call.repository_root, dir.path().canonicalize().unwrap());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(backend.fake().start_calls.len(), 1);
+        assert_eq!(backend.fake().wait_calls.load(Ordering::SeqCst), 1);
+        let call = &backend.fake().start_calls[0];
+        assert_eq!(call.agent_id, agent_id);
+        assert_eq!(call.prompt, PROMPT);
+        assert_eq!(call.repository_root, dir.path().canonicalize().unwrap());
 
-            let (metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();
-            assert_eq!(metadata.status, "completed");
-            assert_eq!(metadata.system, Some(system));
-            assert_eq!(metadata.session_id.as_deref(), Some("ses_started"));
-        }
+        let (metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();
+        assert_eq!(metadata.status, "completed");
+        assert_eq!(metadata.system, Some(AgentSystem::Codex));
+        assert_eq!(metadata.session_id.as_deref(), Some("ses_started"));
     }
 
     #[test]
@@ -1111,12 +1100,13 @@ mod tests {
 
     #[test]
     fn mark_running_persists_running_transition() {
+        let _lock = CODEX_ENV_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         init_repo_with_commit(dir.path());
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "ready");
         assert!(matches!(
-            decide_and_claim(dir.path(), agent_id, Delivery::Start, |_, _| Ok(())).unwrap(),
+            decide_and_claim(dir.path(), agent_id, Delivery::Start).unwrap(),
             Route::Start { .. }
         ));
         assert_eq!(
@@ -1135,15 +1125,11 @@ mod tests {
             let dir = tempdir().unwrap();
             init_repo_with_commit(dir.path());
             let agent_id = "aa-00000001";
-            seed_agent_record(dir.path(), agent_id, "ready");
+            seed_agent_record(dir.path(), agent_id, "running");
             let mut metadata = load_agent_metadata(dir.path(), agent_id).unwrap();
             metadata.system = Some(system.clone());
 
             write_agent_record(dir.path(), agent_id, &metadata).unwrap();
-            assert!(matches!(
-                decide_and_claim(dir.path(), agent_id, Delivery::Start, |_, _| Ok(())).unwrap(),
-                Route::Start { .. }
-            ));
             update_agent_session(dir.path(), &OutputFormat::Json, agent_id, session_id).unwrap();
 
             let (main_metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();

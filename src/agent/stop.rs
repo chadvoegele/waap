@@ -605,7 +605,7 @@ mod tests {
         let error = crate::agent::prompt::prompt_agent(
             dir.path(),
             dir.path(),
-            || panic!("backend must not start"),
+            Err(io::Error::other("control root unavailable")),
             &crate::cli::OutputFormat::Json,
             "aa-test",
             crate::cli::Delivery::Start,
