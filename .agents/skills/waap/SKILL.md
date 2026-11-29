@@ -30,12 +30,18 @@ agent_id=$(waap --output-format json agent new --system pi | jq -er '.agent_id')
 This creates `${waap_data}/agents/<agent-id>/agent.md`. IDs start with `aa-` followed by the `--name` slug or eight lowercase hex characters. Use the returned ID.
 
 ```sh
-waap agent prompt --agent-id "$agent_id" --delivery=start < task.md
+waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
 This starts the turn with prompt text from stdin. Alternatively, pass `--text`.
 
 Steer the active turn with `waap agent prompt --agent-id "$agent_id" --delivery=steer --text='Focus on keyboard navigation.'`.
+
+Omit `--delivery` to use the default, `asap`: start a turn if the agent can start one, or steer the active turn.
+
+```sh
+waap agent prompt --agent-id "$agent_id" --text='Check keyboard navigation.'
+```
 
 Stop the agent, or omit `--agent-id` to stop all running agents in this repository:
 
@@ -108,7 +114,7 @@ It is helpful to ensure continuity across agents, to also instruct the agent to 
 
 ## Agent Parallelization
 
-`waap agent prompt --delivery=start` starts a turn at the root of the launch checkout, even from a subdirectory of a linked worktree. The [Developer role](./roles/developer/agent.md) creates and removes its own worktree.
+`waap agent prompt --delivery=start` starts a turn at the root of the launch checkout. The [Developer role](./roles/developer/agent.md) creates and removes its own worktree.
 
 ## Agent Frontmatter
 
@@ -151,19 +157,17 @@ waap ticket update --ticket-id tt-example-feature --set-status in-progress
 waap ticket update --ticket-id tt-example-feature --set-status completed
 ```
 
-Register a planner and a developer. Choose `pi` (the default), `codex`, `claude`, or `opencode` at registration. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
+Register an agent. Choose `pi` (the default), `codex`, `claude`, or `opencode`. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
 
 ```sh
-planner_id=$(waap --output-format json agent new --name Planner | jq -er '.agent_id')
-developer_id=$(waap --output-format json agent new --system pi \
+agent_id=$(waap --output-format json agent new --system pi \
   --model gpt-6.2-sol --reasoning-effort high | jq -er '.agent_id')
 ```
 
-Send the role prompts:
+Send a prompt from a file:
 
 ```sh
-waap agent prompt --agent-id "$planner_id" --delivery=start < .agents/skills/waap/roles/planner/agent.md
-waap agent prompt --agent-id "$developer_id" --delivery=start < resolved-developer-agent.md
+waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
 `--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID. Pi handles session lookup and may create a session if the ID is missing from its store.
@@ -180,8 +184,6 @@ Accepted efforts are `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 Codex also accepts `none` and `ultra`; Pi also accepts `off`.
 
 For OpenCode, set `OPENCODE_SERVER_URL`, `OPENCODE_SERVER_USERNAME`, `OPENCODE_SERVER_PASSWORD`, and `OPENCODE_SERVER_MODEL`. The model accepts `provider/model` or `provider/model/variant`; recognized variants are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
-
-WAAP records the turn's outcome automatically; do not update agent lifecycle status yourself.
 
 Prefer `--output-format json` when scripting and parse the `agent_id` or `ticket_id` fields from command output.
 

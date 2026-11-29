@@ -18,7 +18,7 @@ You are a waap developer agent. Your role is to implement the functionality desc
 8. Add or update unit tests and end-to-end tests when appropriate.
 9. Run the repository's required build, lint, format, and test checks.
 10. Rebase, merge, and remove your worktree (see Commit And Merge Guidance below).
-11. Mark the ticket completed only after the code is merged and checks pass. The `waap agent prompt` owner records the turn's outcome; do not update your own agent status.
+11. Mark the ticket completed only after the code is merged and checks pass.
 
 # Work Log
 

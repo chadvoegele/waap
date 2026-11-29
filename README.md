@@ -17,9 +17,9 @@ waap stores state in a directory under `~/.local/state/waap/data/`. Set `--waap-
 `waap` uses two types:
 
 1. `waap` tickets describe implementation work and live at `${waap_data}/tickets/<ticket-id>/ticket.md`.
-2. `waap` agents track a registered backend, the latest turn's status, and its session ID once opened. Their metadata lives at `${waap_data}/agents/<agent-id>/agent.md`.
+2. `waap` agents contain agent state: backend, turn status, and session ID. Their metadata lives at `${waap_data}/agents/<agent-id>/agent.md`.
 
-Records use TOML frontmatter for metadata; tickets also have a Markdown body. Prompts are sent directly to the agent, not stored in its record. Run `waap check` to validate the state. Git tracking is optional: if you track state, stage and commit changes yourself.
+Records use TOML frontmatter for metadata; tickets also have a Markdown body. Run `waap check` to validate the state. Git tracking is optional: if you track state, stage and commit changes yourself.
 
 Frequently but not always, agents are assigned to work on tickets.
 
@@ -54,19 +54,30 @@ Implement the file picker
 Next register an agent to work on the ticket. Pi is the default backend; choose a different backend with `--system` at registration.
 
 ```sh
-waap agent new --name "File Picker Implementer" --system pi
-# Agent ID: aa-file-picker-implementer
+waap agent new --name "File Picker Implementer"
+# Created agent aa-file-picker-implementer
 ```
 
-Registration creates a metadata-only `agent.md` with `status = "ready"` and does not open a session. Use the returned ID to send instructions, either with `--text` or by redirecting a Markdown file into `agent prompt`:
+This creates an `agent.md` file at `${waap_data}/agents/aa-file-picker-implementer/agent.md` like
+
+```toml
++++
+name = "File Picker Implementer"
+creation_date = 2026-07-06T10:47:39Z
+status = "ready"
+system = "pi"
++++
+```
+
+Then send a prompt using the agent ID:
 
 ```sh
-waap agent prompt --agent-id aa-file-picker-implementer --delivery=start \
+waap agent prompt --agent-id aa-file-picker-implementer \
   --text='Continue working on `tt-file-picker` until done.'
-# Or: waap agent prompt --agent-id aa-file-picker-implementer --delivery=start < task.md
+# Or: waap agent prompt --agent-id aa-file-picker-implementer < task.md
 ```
 
-From another terminal, steer the active turn or stop it:
+Steer the active turn or stop it:
 
 ```sh
 waap agent prompt --agent-id aa-file-picker-implementer --delivery=steer \
@@ -76,7 +87,7 @@ waap agent stop --agent-id aa-file-picker-implementer
 
 Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended. Steering is supported by Pi and Codex.
 
-To continue a completed or aborted Pi agent with a saved session ID, send another `--delivery=start` prompt. Pi handles session lookup and may create a session if the ID is missing from its store. Other backends do not support follow-up turns. For Pi and Codex, set optional `--model` and `--reasoning-effort` at registration to override environment defaults. See [Agent prompt delivery](specs/agent-turns.md).
+After the turn ends, resume a Pi session by sending another `waap agent prompt` with the same agent ID.
 
 ## `waap` Loop
 
