@@ -212,6 +212,10 @@ The start path of `waap agent prompt` persists `running` in shared state before 
 
 See [Pi agent system](pi-agent-system.md).
 
+### acp
+
+See [ACP backend](acp-backend.md) for local stdio servers and `WAAP_ACP_COMMAND`. ACP agents support one turn; create a fresh agent for each prompt.
+
 ### opencode
 
 opencode runs against a remote server through its authenticated HTTP API. `waap` creates the session against the canonical repository root with denied interactive permissions, establishes the repository-wide SSE event stream, then submits the prompt text to `POST /session/{sessionID}/prompt_async`. The prompt uses `$OPENCODE_SERVER_MODEL` as `provider/model` or `provider/model/variant`, the `build` agent, and a text part. Recognized OpenCode reasoning variants (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`) are forwarded in the top-level `variant` field; without one, the field is omitted so the agent default applies. Other trailing segments remain part of slash-containing model IDs, consistent with the current models.dev catalog. Matching completed text, tool, step, and error events are forwarded as JSON lines; matching idle status completes the run.

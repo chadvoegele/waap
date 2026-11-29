@@ -57,6 +57,7 @@ impl AgentSessionRun {
 }
 
 pub(super) enum Runner {
+    Acp(Box<super::acp::AcpRunner>),
     Claude(super::claude::ClaudeRunner),
     Codex(Box<super::codex::CodexRunner>),
     Opencode(super::opencode::OpencodeRunner),
@@ -68,6 +69,7 @@ pub(super) enum Runner {
 impl Runner {
     pub(super) async fn run(&mut self, receiver: Receiver<Command>) -> io::Result<RunOutcome> {
         match self {
+            Self::Acp(runner) => runner.run(receiver).await,
             Self::Claude(runner) => runner.run(receiver).await,
             Self::Codex(runner) => runner.run(receiver).await,
             Self::Opencode(runner) => runner.run(receiver).await,
@@ -79,6 +81,7 @@ impl Runner {
 
     pub(super) async fn cleanup(&mut self) -> io::Result<()> {
         match self {
+            Self::Acp(runner) => runner.cleanup().await,
             Self::Claude(runner) => runner.cleanup().await,
             Self::Codex(runner) => runner.cleanup().await,
             Self::Opencode(_) => Ok(()),
@@ -110,6 +113,7 @@ impl AgentSystem {
 }
 
 pub(super) enum Backend {
+    Acp(super::acp::AcpBackend),
     Claude(ClaudeBackend),
     Codex(CodexBackend),
     Opencode(OpencodeBackend),
@@ -125,6 +129,7 @@ impl Backend {
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
         match self {
+            Self::Acp(b) => b.start(context, receiver).await,
             Self::Claude(b) => b.start(context, receiver).await,
             Self::Codex(b) => b.start(context, receiver).await,
             Self::Opencode(b) => b.start(context, receiver).await,
@@ -135,6 +140,7 @@ impl Backend {
     }
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         match self {
+            Self::Acp(_) => Err(super::acp::active_stop_unsupported()),
             Self::Claude(b) => b.abort(context).await,
             Self::Codex(b) => b.abort(context).await,
             Self::Opencode(b) => b.abort(context).await,
@@ -155,6 +161,7 @@ impl Backend {
 
     pub(super) fn type_name(&self) -> &'static str {
         match self {
+            Self::Acp(_) => std::any::type_name::<super::acp::AcpBackend>(),
             Self::Claude(_) => std::any::type_name::<ClaudeBackend>(),
             Self::Codex(_) => std::any::type_name::<CodexBackend>(),
             Self::Opencode(_) => std::any::type_name::<OpencodeBackend>(),

@@ -267,6 +267,7 @@ while IFS= read -r ignored; do :; done
         .env("WAAP_FAKE_PID", &pid)
         .env("WAAP_FAKE_RECORD", project.get_agent_record_path(&agent_id))
         .env("WAAP_FAKE_SNAPSHOT", &snapshot)
+        .env("WAAP_ACP_COMMAND", "unterminated '")
         .env_remove("WAAP_PI_MODEL")
         .env_remove("WAAP_PI_REASONING_EFFORT")
         .stdin(Stdio::piped())
