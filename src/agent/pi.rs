@@ -93,7 +93,7 @@ impl PiBackend {
         let (client, session_id) = match started {
             Ok(started) => started,
             Err(error) => {
-                return super::run::collapse_errors(Err(error), process.terminate().await)
+                return super::process::collapse_errors(Err(error), process.terminate().await)
             }
         };
         Ok(AgentSessionRun::new(

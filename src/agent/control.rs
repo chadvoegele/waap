@@ -75,7 +75,7 @@ pub(in crate::agent) mod tests {
                 }),
                 receiver,
             );
-            let mut app = crate::agent::run::AgentApp::new(
+            let mut app = crate::agent::prompt::AgentApp::new(
                 session,
                 ControlServer::new(self.listener, dispatcher),
             );
@@ -205,7 +205,7 @@ pub(in crate::agent) mod tests {
             }),
             receiver,
         );
-        let mut app = crate::agent::run::AgentApp::new(
+        let mut app = crate::agent::prompt::AgentApp::new(
             session,
             ControlServer::new(fixture.listener, dispatcher),
         );

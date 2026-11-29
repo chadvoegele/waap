@@ -29,7 +29,6 @@ mod opencode;
 mod pi;
 mod process;
 mod prompt;
-mod run;
 mod runtime;
 mod steer;
 mod stop;

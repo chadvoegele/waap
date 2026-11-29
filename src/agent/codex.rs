@@ -78,7 +78,10 @@ impl CodexBackend {
         let thread_id = match startup {
             Ok(thread_id) => thread_id,
             Err(error) => {
-                return super::run::collapse_errors(Err(error), server.process.terminate().await)
+                return super::process::collapse_errors(
+                    Err(error),
+                    server.process.terminate().await,
+                )
             }
         };
         Ok(AgentSessionRun::new(

@@ -2,9 +2,13 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::backend::{Backend, StartContext};
+use super::backend::{AgentSessionRun, Backend, RunOutcome, StartContext};
+use super::commands::CommandDispatcher;
+use super::control::{ControlServer, SocketListener, SocketPath};
+use super::process::collapse_errors;
 use super::{
-    load_agent_metadata, transition_agent_status, write_agent_record, AgentStatus, AgentSystem,
+    agent_report_json, load_agent_metadata, load_agent_report, print_agent_report_human,
+    transition_agent_status, write_agent_record, AgentReport, AgentStatus, AgentSystem,
 };
 use crate::cli::{Delivery, OutputFormat};
 use crate::root::ControlRoot;
@@ -33,7 +37,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-pub(super) enum Route {
+enum Route {
     Steer,
     Start {
         backend: Box<Backend>,
@@ -41,7 +45,7 @@ pub(super) enum Route {
     },
 }
 
-pub(super) fn decide_and_claim(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> {
+fn decide_and_claim(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> {
     let _lock = crate::state::StateLock::acquire(root)?;
     let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
@@ -100,7 +104,7 @@ pub(crate) fn prompt_agent(
         Route::Start {
             mut backend,
             session_id,
-        } => super::run::own_turn(
+        } => own_turn(
             root,
             control,
             output,
@@ -115,125 +119,193 @@ pub(crate) fn prompt_agent(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent::{AgentRunOptions, PI_ENV_LOCK};
-
-    #[test]
-    fn input_is_validated_without_trimming_or_falling_back() {
-        let input = "  # 雪\n\n`'$HOME'`\n";
-        assert_eq!(read_prompt(None, false, input.as_bytes()).unwrap(), input);
-        assert_eq!(
-            read_prompt(Some(input.into()), true, &[][..]).unwrap(),
-            input
-        );
-        assert!(read_prompt(None, true, input.as_bytes()).is_err());
-        assert!(read_prompt(None, false, &[][..]).is_err());
-        assert!(read_prompt(Some("  \n".into()), false, input.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn steering_uses_the_owner_listening_when_it_connects() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-        use std::time::Duration;
-
-        let repo = tempfile::tempdir().unwrap();
-        crate::test_git::init_repo_with_commit(repo.path());
-        let root = tempfile::tempdir().unwrap();
-        let runtime = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let control =
-            crate::root::find_control_root_in(repo.path(), Some(runtime.path().as_os_str()))
-                .unwrap();
-        let id = "aa-route";
-        let path = super::super::agent_path(root.path(), id);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "+++\ncreation_date = 2026-06-18T15:00:34Z\nstatus = \"running\"\nsystem = \"pi\"\n+++\n").unwrap();
-        let socket = super::super::control::SocketPath::for_agent(&control, id).unwrap();
-        std::fs::create_dir_all(socket.as_path().parent().unwrap()).unwrap();
-        let old = UnixListener::bind(socket.as_path()).unwrap();
-        std::fs::remove_file(socket.as_path()).unwrap();
-        let listener = UnixListener::bind(socket.as_path()).unwrap();
-        let receiver = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "steer");
-            assert_eq!(request["prompt"], "new owner");
-            let reply = serde_json::json!({
-                "version": 1, "request_id": request["request_id"], "accepted": true
-            });
-            writeln!(stream, "{reply}").unwrap();
-        });
-        let code = prompt_agent(
-            repo.path(),
-            root.path(),
-            Ok(control),
-            &OutputFormat::Json,
-            id,
-            Delivery::Asap,
-            "new owner",
-        )
-        .unwrap();
-        receiver.join().unwrap();
-        assert_eq!(code, ExitCode::SUCCESS);
-        old.set_nonblocking(true).unwrap();
-        assert_eq!(old.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    }
-
-    #[test]
-    fn delivery_matrix_changes_state_only_for_starts() {
-        use AgentStatus::*;
-        use Delivery::*;
-        let _lock = PI_ENV_LOCK.lock().unwrap();
-        for (status, routes) in [
-            (Ready, ["start", "reject", "start"]),
-            (Running, ["reject", "steer", "steer"]),
-            (Completed, ["start", "reject", "start"]),
-            (Aborted, ["start", "reject", "start"]),
-            (Failed, ["reject", "reject", "reject"]),
-        ] {
-            for (delivery, expected) in [Start, Steer, Asap].into_iter().zip(routes) {
-                let dir = tempfile::tempdir().unwrap();
-                let id = "aa-route";
-                let saved = (status != Ready).then_some("saved");
-                write_agent_record(
-                    dir.path(),
-                    id,
-                    &super::super::AgentMetadata {
-                        name: None,
-                        creation_date: "2026-06-18T15:00:34Z".into(),
-                        status: status.as_str().into(),
-                        session_id: saved.map(str::to_owned),
-                        system: Some(AgentSystem::Pi),
-                        options: AgentRunOptions::default(),
-                    },
-                )
-                .unwrap();
-                let path = super::super::agent_path(dir.path(), id);
-                let before = std::fs::read(&path).unwrap();
-                let route = decide_and_claim(dir.path(), id, delivery);
-                match route {
-                    Ok(Route::Start { session_id, .. }) => {
-                        assert_eq!(expected, "start");
-                        assert_eq!(session_id.as_deref(), saved);
-                        let record = load_agent_metadata(dir.path(), id).unwrap();
-                        assert_eq!(record.status, "running");
-                        assert_eq!(record.session_id.as_deref(), saved);
-                    }
-                    Ok(Route::Steer) => assert_eq!(expected, "steer"),
-                    Err(error) => assert_eq!(expected, "reject", "{error}"),
-                }
-                if expected != "start" {
-                    assert_eq!(std::fs::read(path).unwrap(), before);
-                }
-            }
-        }
+fn print_run_agent_report(output_format: &OutputFormat, header: &str, report: &AgentReport) {
+    match output_format {
+        OutputFormat::Json => println!("{}", agent_report_json(report)),
+        OutputFormat::HumanReadable => print_agent_report_human(header, report),
     }
 }
+
+fn own_turn(
+    waap_root: &Path,
+    control_root: io::Result<ControlRoot>,
+    output_format: &OutputFormat,
+    context: StartContext<'_>,
+    session_id: Option<&str>,
+    backend: &mut Backend,
+) -> io::Result<ExitCode> {
+    let id = context.agent_id;
+    let execution = execute_turn(
+        waap_root,
+        control_root,
+        output_format,
+        context,
+        session_id,
+        backend,
+    );
+    let (status, header, result) = match execution {
+        Ok(RunOutcome::Completed) => (
+            AgentStatus::Completed,
+            "Completed agent",
+            Ok(ExitCode::SUCCESS),
+        ),
+        Ok(RunOutcome::Aborted) => (AgentStatus::Aborted, "Aborted agent", Ok(ExitCode::SUCCESS)),
+        Ok(RunOutcome::Failed(code)) => (AgentStatus::Failed, "Failed agent", Ok(code)),
+        Err(error) => (AgentStatus::Failed, "Failed agent", Err(error)),
+    };
+    let settlement = persist_agent_status(waap_root, output_format, id, status, header);
+    match (result, settlement) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(primary), Err(error)) => Err(io::Error::new(
+            primary.kind(),
+            format!(
+                "{primary}; failed to persist agent {} state: {error}",
+                status.as_str()
+            ),
+        )),
+    }
+}
+
+fn execute_turn(
+    waap_root: &Path,
+    control_root: io::Result<ControlRoot>,
+    output_format: &OutputFormat,
+    context: StartContext<'_>,
+    session_id: Option<&str>,
+    backend: &mut Backend,
+) -> io::Result<RunOutcome> {
+    let agent_id = context.agent_id;
+    let report = load_agent_report(waap_root, agent_id)?;
+    print_run_agent_report(output_format, "Running agent", &report);
+    let repository_root = context.repository_root.canonicalize()?;
+    let socket_path = SocketPath::for_agent(&control_root?, agent_id)?;
+    super::runtime::new()?.block_on(async {
+        let (dispatcher, receiver) = CommandDispatcher::create_channel();
+        let mut session_run = backend
+            .start(
+                StartContext {
+                    repository_root: &repository_root,
+                    ..context
+                },
+                session_id,
+                receiver,
+            )
+            .await?;
+        let listener = (|| {
+            if session_id.is_none() {
+                update_agent_session(waap_root, output_format, agent_id, &session_run.session_id)?;
+            }
+            SocketListener::bind(socket_path)
+        })();
+        match listener {
+            Ok(listener) => {
+                AgentApp::new(session_run, ControlServer::new(listener, dispatcher))
+                    .run()
+                    .await
+            }
+            Err(error) => collapse_errors(Err(error), session_run.runner.cleanup().await),
+        }
+    })
+}
+
+pub(super) struct AgentApp {
+    run: AgentSessionRun,
+    control: ControlServer,
+}
+
+impl AgentApp {
+    pub(super) fn new(run: AgentSessionRun, control: ControlServer) -> Self {
+        Self { run, control }
+    }
+
+    pub(super) async fn run(&mut self) -> io::Result<RunOutcome> {
+        use futures_util::FutureExt;
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let (outcome, control) = tokio::join!(
+            async {
+                let result = std::panic::AssertUnwindSafe(self.run.run())
+                    .catch_unwind()
+                    .await;
+                let _ = shutdown.send(());
+                result.unwrap_or_else(|_| Err(io::Error::other("agent wait panicked")))
+            },
+            self.control.run(async {
+                let _ = stopped.await;
+            }),
+        );
+        if let Err(error) = control {
+            log::error!("control server failed: {error}");
+        }
+        let outcome = collapse_errors(outcome, self.control.close());
+        collapse_errors(outcome, self.cleanup().await)
+    }
+
+    async fn cleanup(&mut self) -> io::Result<()> {
+        self.run.runner.cleanup().await
+    }
+}
+
+fn update_agent_session(
+    waap_root: &Path,
+    output_format: &OutputFormat,
+    agent_id: &str,
+    session_id: &str,
+) -> io::Result<()> {
+    let report = {
+        let _lock = crate::state::StateLock::acquire(waap_root)?;
+        let mut metadata = load_agent_metadata(waap_root, agent_id)?;
+        if metadata.status != AgentStatus::Running.as_str() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agent {agent_id} must be running to assign a session"),
+            ));
+        }
+        if let Some(existing_session_id) = &metadata.session_id {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("agent {agent_id} already has session id {existing_session_id}"),
+            ));
+        }
+        metadata.session_id = Some(session_id.to_string());
+        write_agent_record(waap_root, agent_id, &metadata)?;
+        load_agent_report(waap_root, agent_id)?
+    };
+    print_run_agent_report(
+        output_format,
+        &format!(
+            "{} session",
+            report
+                .metadata
+                .system
+                .as_ref()
+                .map_or("Agent", AgentSystem::as_str)
+        ),
+        &report,
+    );
+    Ok(())
+}
+
+fn persist_agent_status(
+    waap_root: &Path,
+    output_format: &OutputFormat,
+    agent_id: &str,
+    status: AgentStatus,
+    header: &str,
+) -> io::Result<()> {
+    let report = {
+        let _lock = crate::state::StateLock::acquire(waap_root)?;
+        let mut metadata = load_agent_metadata(waap_root, agent_id)?;
+        if metadata.status == status.as_str() {
+            return Ok(());
+        }
+        transition_agent_status(&mut metadata, status)?;
+        write_agent_record(waap_root, agent_id, &metadata)?;
+        load_agent_report(waap_root, agent_id)?
+    };
+    print_run_agent_report(output_format, header, &report);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
