@@ -207,10 +207,9 @@ pub(crate) fn write_agent_record(
     waap_root: &Path,
     agent_id: &str,
     metadata: &AgentMetadata,
-    body: &str,
 ) -> io::Result<()> {
     let path = agent_path(waap_root, agent_id);
-    let contents = serialize_record(&metadata.to_frontmatter_lines(), body);
+    let contents = serialize_record(&metadata.to_frontmatter_lines(), "");
     crate::state::write_record_atomically(&path, &contents)
 }
 

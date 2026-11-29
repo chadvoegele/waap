@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use super::backend::StartContext;
 use super::{
-    read_agent_record, transition_agent_status, write_agent_record, AgentRunOptions, AgentStatus,
+    load_agent_metadata, transition_agent_status, write_agent_record, AgentRunOptions, AgentStatus,
     AgentSystem,
 };
 use crate::cli::{Delivery, OutputFormat};
@@ -49,7 +49,7 @@ pub(super) fn decide_and_claim<B>(
     configure: impl FnOnce(&AgentSystem, &AgentRunOptions) -> io::Result<B>,
 ) -> io::Result<Route<B>> {
     let _lock = crate::state::StateLock::acquire(root)?;
-    let (mut metadata, body) = read_agent_record(root, id)?;
+    let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
     if status == AgentStatus::Running && delivery != Delivery::Start {
         return Ok(Route::Steer);
@@ -81,7 +81,7 @@ pub(super) fn decide_and_claim<B>(
         ));
     }
     let backend = configure(system, &metadata.options)?;
-    write_agent_record(root, id, &metadata, &body)?;
+    write_agent_record(root, id, &metadata)?;
     Ok(Route::Start {
         backend,
         session_id: metadata.session_id,
@@ -224,7 +224,6 @@ mod tests {
                         system: Some(AgentSystem::Pi),
                         options: AgentRunOptions::default(),
                     },
-                    "",
                 )
                 .unwrap();
                 let path = super::super::agent_path(dir.path(), id);
@@ -237,7 +236,7 @@ mod tests {
                     Ok(Route::Start { session_id, .. }) => {
                         assert_eq!(expected, "start");
                         assert_eq!(session_id.as_deref(), saved);
-                        let (record, _) = read_agent_record(dir.path(), id).unwrap();
+                        let record = load_agent_metadata(dir.path(), id).unwrap();
                         assert_eq!(record.status, "running");
                         assert_eq!(record.session_id.as_deref(), saved);
                     }

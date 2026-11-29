@@ -6,7 +6,7 @@ use super::backend::{AgentSessionRun, Backend, RunOutcome, StartContext};
 use super::commands::CommandDispatcher;
 use super::control::{ControlServer, SocketListener, SocketPath};
 use crate::agent::{
-    agent_report_json, load_agent_report, print_agent_report_human, read_agent_record,
+    agent_report_json, load_agent_metadata, load_agent_report, print_agent_report_human,
     transition_agent_status, write_agent_record, AgentReport, AgentStatus, AgentSystem,
 };
 use crate::cli::OutputFormat;
@@ -162,7 +162,7 @@ fn update_agent_session(
 ) -> io::Result<()> {
     let report = {
         let _lock = crate::state::StateLock::acquire(waap_root)?;
-        let (mut metadata, body) = read_agent_record(waap_root, agent_id)?;
+        let mut metadata = load_agent_metadata(waap_root, agent_id)?;
         if metadata.status != AgentStatus::Running.as_str() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -176,7 +176,7 @@ fn update_agent_session(
             ));
         }
         metadata.session_id = Some(session_id.to_string());
-        write_agent_record(waap_root, agent_id, &metadata, &body)?;
+        write_agent_record(waap_root, agent_id, &metadata)?;
         load_agent_report(waap_root, agent_id)?
     };
     print_run_agent_report(
@@ -203,12 +203,12 @@ fn persist_agent_status(
 ) -> io::Result<()> {
     let report = {
         let _lock = crate::state::StateLock::acquire(waap_root)?;
-        let (mut metadata, body) = read_agent_record(waap_root, agent_id)?;
+        let mut metadata = load_agent_metadata(waap_root, agent_id)?;
         if metadata.status == status.as_str() {
             return Ok(());
         }
         transition_agent_status(&mut metadata, status)?;
-        write_agent_record(waap_root, agent_id, &metadata, &body)?;
+        write_agent_record(waap_root, agent_id, &metadata)?;
         load_agent_report(waap_root, agent_id)?
     };
     print_run_agent_report(output_format, header, &report);
@@ -229,8 +229,9 @@ mod tests {
     use crate::agent::backend::{fake::FakeBackend, Backend, RunOutcome, StartContext};
     use crate::agent::prompt::{decide_and_claim, prompt_agent, Route};
     use crate::agent::{
-        agent_report_json, read_agent_record, transition_agent_status, write_agent_record,
-        AgentMetadata, AgentReport, AgentStatus, AgentSystem, CODEX_ENV_LOCK, PI_ENV_LOCK,
+        agent_report_json, load_agent_metadata, read_agent_record, transition_agent_status,
+        write_agent_record, AgentMetadata, AgentReport, AgentStatus, AgentSystem, CODEX_ENV_LOCK,
+        PI_ENV_LOCK,
     };
     use crate::cli::{Delivery, OutputFormat};
     use crate::test_git::{init_repo_with_commit, run as git};
@@ -471,9 +472,9 @@ mod tests {
     }
 
     fn set_system(root: &Path, id: &str, system: AgentSystem) {
-        let (mut metadata, body) = read_agent_record(root, id).unwrap();
+        let mut metadata = load_agent_metadata(root, id).unwrap();
         metadata.system = Some(system);
-        write_agent_record(root, id, &metadata, &body).unwrap();
+        write_agent_record(root, id, &metadata).unwrap();
     }
 
     fn write_file(path: &Path, contents: &str) {
@@ -1135,10 +1136,10 @@ mod tests {
             init_repo_with_commit(dir.path());
             let agent_id = "aa-00000001";
             seed_agent_record(dir.path(), agent_id, "ready");
-            let (mut metadata, body) = read_agent_record(dir.path(), agent_id).unwrap();
+            let mut metadata = load_agent_metadata(dir.path(), agent_id).unwrap();
             metadata.system = Some(system.clone());
 
-            write_agent_record(dir.path(), agent_id, &metadata, &body).unwrap();
+            write_agent_record(dir.path(), agent_id, &metadata).unwrap();
             assert!(matches!(
                 decide_and_claim(dir.path(), agent_id, Delivery::Start, |_, _| Ok(())).unwrap(),
                 Route::Start { .. }
@@ -1260,7 +1261,7 @@ mod tests {
 
     #[test]
     fn run_agent_claude_updates_status_and_session_id_in_frontmatter() {
-        use crate::agent::{load_agent_report, read_agent_record, AgentSystem};
+        use crate::agent::{load_agent_metadata, load_agent_report, AgentSystem};
 
         let dir = tempdir().unwrap();
         let agent_id = "aa-3881fda0";
@@ -1270,12 +1271,12 @@ mod tests {
             "+++\ncreation_date = 2026-06-18T15:00:34Z\nrole = \"developer\"\nstatus = \"ready\"\nsystem = \"codex\"\n+++\n\n# Purpose\nDo work\n",
         );
 
-        let (mut metadata, body) = read_agent_record(dir.path(), agent_id).unwrap();
+        let mut metadata = load_agent_metadata(dir.path(), agent_id).unwrap();
         let session_id = "ses_test123".to_string();
         metadata.session_id = Some(session_id.clone());
         metadata.system = Some(AgentSystem::Claude);
         metadata.status = "running".to_string();
-        crate::agent::write_agent_record(dir.path(), agent_id, &metadata, &body).unwrap();
+        crate::agent::write_agent_record(dir.path(), agent_id, &metadata).unwrap();
 
         let report = load_agent_report(dir.path(), agent_id).unwrap();
 
@@ -1286,7 +1287,7 @@ mod tests {
         assert!(contents.contains("status = \"running\"\n"));
         assert!(contents.contains("session_id = \"ses_test123\"\n"));
         assert!(contents.contains("system = \"claude\"\n"));
-        assert!(contents.contains("# Purpose\nDo work\n"));
+        assert!(contents.ends_with("+++\n"));
     }
 
     #[test]
@@ -1360,9 +1361,9 @@ mod tests {
     }
 
     fn abort_agent(root: &Path, agent_id: &str) -> std::io::Result<()> {
-        let (mut metadata, body) = read_agent_record(root, agent_id)?;
+        let mut metadata = load_agent_metadata(root, agent_id)?;
         transition_agent_status(&mut metadata, AgentStatus::Aborted)?;
-        write_agent_record(root, agent_id, &metadata, &body)?;
+        write_agent_record(root, agent_id, &metadata)?;
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "abort agent"]);
         Ok(())
@@ -1373,9 +1374,9 @@ mod tests {
         agent_id: &str,
         status: AgentStatus,
     ) -> std::io::Result<()> {
-        let (mut metadata, body) = read_agent_record(root, agent_id)?;
+        let mut metadata = load_agent_metadata(root, agent_id)?;
         transition_agent_status(&mut metadata, status)?;
-        write_agent_record(root, agent_id, &metadata, &body)?;
+        write_agent_record(root, agent_id, &metadata)?;
         git(root, &["add", "-A"]);
         git(
             root,

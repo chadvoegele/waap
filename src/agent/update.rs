@@ -3,7 +3,8 @@ use std::path::Path;
 
 use crate::agent::get::load_agent_report;
 use crate::agent::{
-    agent_report_json, print_agent_report_human, read_agent_record, write_agent_record, AgentReport,
+    agent_report_json, load_agent_metadata, print_agent_report_human, write_agent_record,
+    AgentReport,
 };
 use crate::cli::OutputFormat;
 
@@ -20,9 +21,9 @@ pub(crate) fn update_agent(
     name: &str,
 ) -> io::Result<AgentReport> {
     let _lock = crate::state::StateLock::acquire(waap_root)?;
-    let (mut metadata, body) = read_agent_record(waap_root, agent_id)?;
+    let mut metadata = load_agent_metadata(waap_root, agent_id)?;
     metadata.name = Some(name.to_owned());
-    write_agent_record(waap_root, agent_id, &metadata, &body)?;
+    write_agent_record(waap_root, agent_id, &metadata)?;
     load_agent_report(waap_root, agent_id)
 }
 
@@ -32,7 +33,7 @@ mod tests {
     use crate::agent::AgentSystem;
 
     #[test]
-    fn name_update_preserves_lifecycle_identity_and_body() {
+    fn name_update_preserves_lifecycle_identity_and_writes_only_metadata() {
         let dir = tempfile::tempdir().unwrap();
         for (status, session) in [
             ("ready", ""),
@@ -56,7 +57,7 @@ mod tests {
                 (status == "running").then_some("ses_new")
             );
             let contents = std::fs::read_to_string(path).unwrap();
-            assert!(contents.ends_with("\n# Existing body\n"));
+            assert!(contents.ends_with("+++\n"));
             assert_eq!(report.file_size, contents.len() as u64);
         }
     }

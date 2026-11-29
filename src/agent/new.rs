@@ -36,7 +36,7 @@ pub(crate) fn create_agent(
         system: Some(system),
         options,
     };
-    write_agent_record(waap_root, &agent_id, &metadata, "")?;
+    write_agent_record(waap_root, &agent_id, &metadata)?;
     let path = agent_path(waap_root, &agent_id);
     let file_size = fs::metadata(&path)?.len();
 
