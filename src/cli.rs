@@ -63,6 +63,10 @@ pub(crate) enum AgentCommand {
         name: Option<String>,
         #[arg(long, value_enum, default_value = "pi")]
         system: AgentSystem,
+        #[arg(long, value_parser = parse_non_empty_model)]
+        model: Option<String>,
+        #[arg(long, value_enum)]
+        reasoning_effort: Option<ReasoningEffort>,
     },
     /// Start a turn or steer an active turn. Reads redirected stdin unless --text is supplied.
     Prompt {
@@ -72,12 +76,6 @@ pub(crate) enum AgentCommand {
         delivery: Delivery,
         #[arg(long)]
         text: Option<String>,
-
-        #[arg(long, value_parser = parse_non_empty_model)]
-        model: Option<String>,
-
-        #[arg(long, value_enum)]
-        reasoning_effort: Option<ReasoningEffort>,
     },
     /// Get an existing agent's record.
     Get {
@@ -481,22 +479,20 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["waap", "agent", "new", "--system", name]).unwrap();
             assert!(
-                matches!(cli.command, Command::Agent { command: AgentCommand::New { name: None, system } } if system == expected)
+                matches!(cli.command, Command::Agent { command: AgentCommand::New { name: None, system, .. } } if system == expected)
             );
         }
     }
 
     #[test]
-    fn parses_agent_prompt_with_codex_model_and_reasoning_effort() {
+    fn parses_registration_options() {
         let cli = Cli::try_parse_from([
             "waap",
             "agent",
-            "prompt",
-            "--agent-id",
-            "aa-3881fda0",
-            "--delivery=start",
+            "new",
+            "--system=pi",
             "--model",
-            "gpt-5.4",
+            "gpt-6.2-sol",
             "--reasoning-effort",
             "high",
         ])
@@ -505,57 +501,12 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Agent {
-                command: AgentCommand::Prompt {
+                command: AgentCommand::New {
                     model: Some(model),
                     reasoning_effort: Some(ReasoningEffort::High),
                     ..
                 }
-            } if model == "gpt-5.4"
-        ));
-    }
-
-    #[test]
-    fn parses_codex_start_options_independently() {
-        let model = Cli::try_parse_from([
-            "waap",
-            "agent",
-            "prompt",
-            "--agent-id",
-            "aa-3881fda0",
-            "--model",
-            "gpt-5.4",
-        ])
-        .unwrap();
-        let effort = Cli::try_parse_from([
-            "waap",
-            "agent",
-            "prompt",
-            "--agent-id",
-            "aa-3881fda0",
-            "--reasoning-effort",
-            "ultra",
-        ])
-        .unwrap();
-
-        assert!(matches!(
-            model.command,
-            Command::Agent {
-                command: AgentCommand::Prompt {
-                    model: Some(model),
-                    reasoning_effort: None,
-                    ..
-                }
-            } if model == "gpt-5.4"
-        ));
-        assert!(matches!(
-            effort.command,
-            Command::Agent {
-                command: AgentCommand::Prompt {
-                    model: None,
-                    reasoning_effort: Some(ReasoningEffort::Ultra),
-                    ..
-                }
-            }
+            } if model == "gpt-6.2-sol"
         ));
     }
 
@@ -565,9 +516,7 @@ mod tests {
             let cli = Cli::try_parse_from([
                 "waap",
                 "agent",
-                "prompt",
-                "--agent-id",
-                "aa-3881fda0",
+                "new",
                 "--reasoning-effort",
                 effort.as_str(),
             ])
@@ -575,7 +524,7 @@ mod tests {
             assert!(matches!(
                 cli.command,
                 Command::Agent {
-                    command: AgentCommand::Prompt {
+                    command: AgentCommand::New {
                         reasoning_effort: Some(parsed),
                         ..
                     }
@@ -585,27 +534,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_prompt_rejects_invalid_effort_and_empty_model() {
-        let invalid_effort = Cli::try_parse_from([
-            "waap",
-            "agent",
-            "prompt",
-            "--agent-id",
-            "aa-3881fda0",
-            "--reasoning-effort",
-            "extreme",
-        ])
-        .unwrap_err();
-        let empty_model = Cli::try_parse_from([
-            "waap",
-            "agent",
-            "prompt",
-            "--agent-id",
-            "aa-3881fda0",
-            "--model",
-            "",
-        ])
-        .unwrap_err();
+    fn agent_new_rejects_invalid_effort_and_empty_model() {
+        let invalid_effort =
+            Cli::try_parse_from(["waap", "agent", "new", "--reasoning-effort", "extreme"])
+                .unwrap_err();
+        let empty_model = Cli::try_parse_from(["waap", "agent", "new", "--model", ""]).unwrap_err();
 
         assert_eq!(invalid_effort.kind(), clap::error::ErrorKind::InvalidValue);
         assert_eq!(empty_model.kind(), clap::error::ErrorKind::ValueValidation);
@@ -690,6 +623,8 @@ mod tests {
             ("--delivery=queue", ErrorKind::InvalidValue),
             ("--image=img.png", ErrorKind::UnknownArgument),
             ("--system=codex", ErrorKind::UnknownArgument),
+            ("--model=override", ErrorKind::UnknownArgument),
+            ("--reasoning-effort=off", ErrorKind::UnknownArgument),
         ] {
             assert_eq!(
                 Cli::try_parse_from(["waap", "agent", "prompt", "--agent-id", "aa-test", option])
@@ -717,7 +652,9 @@ mod tests {
             Command::Agent {
                 command: AgentCommand::New {
                     name: None,
-                    system: AgentSystem::Pi
+                    system: AgentSystem::Pi,
+                    model: None,
+                    reasoning_effort: None,
                 }
             }
         ));
@@ -730,7 +667,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Agent {
-                command: AgentCommand::New { name: Some(name), system: AgentSystem::Pi }
+                command: AgentCommand::New { name: Some(name), system: AgentSystem::Pi, .. }
             } if name == "Custom Agent"
         ));
     }

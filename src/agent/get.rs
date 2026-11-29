@@ -125,7 +125,7 @@ system = \"pi\"
         assert_eq!(report.path, dir.path().join("agents/aa-3881fda0/agent.md"));
         assert_eq!(report.metadata.creation_date, "2026-06-18T15:00:34Z");
         assert_eq!(report.metadata.status, "running");
-        assert_eq!(report.metadata.system, AgentSystem::Pi);
+        assert_eq!(report.metadata.system, Some(AgentSystem::Pi));
         assert_eq!(report.metadata.session_id.as_deref(), Some("ses_123"));
         assert_eq!(report.file_size, contents.len() as u64);
     }
@@ -163,7 +163,8 @@ Do work
                 creation_date: "2026-06-18T15:00:34Z".to_string(),
                 status: "running".to_string(),
                 session_id: Some("ses_123".to_string()),
-                system: AgentSystem::Pi,
+                system: Some(AgentSystem::Pi),
+                options: Default::default(),
             },
             file_size: 456,
         };
@@ -179,6 +180,8 @@ Do work
                     "status": "running",
                     "session_id": "ses_123",
                     "system": "pi",
+                    "model": null,
+                    "reasoning_effort": null,
                 },
                 "file_size": 456,
                 "content": "# Purpose\n",

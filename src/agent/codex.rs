@@ -189,8 +189,8 @@ fn get_codex_reasoning_effort_from_env() -> io::Result<Option<ReasoningEffort>> 
     }
 }
 
-fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig> {
-    if options.reasoning_effort == Some(ReasoningEffort::Off) {
+pub(super) fn validate_codex_effort(effort: ReasoningEffort) -> io::Result<()> {
+    if effort == ReasoningEffort::Off {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -198,6 +198,13 @@ fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig>
                 get_codex_effort_labels().join(", ")
             ),
         ));
+    }
+    Ok(())
+}
+
+fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig> {
+    if let Some(effort) = options.reasoning_effort {
+        validate_codex_effort(effort)?;
     }
     let model = options.model.clone().or_else(|| {
         env::var("CODEX_MODEL")

@@ -73,7 +73,20 @@ pub(crate) fn stop_agents_with_systems(
     };
     let mut agent_stops = Vec::new();
     for report in selected {
-        let mut backend = report.metadata.system.backend(None)?;
+        let mut backend = report
+            .metadata
+            .system
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid agent metadata: running agent {} has no persisted system; restore its system field before retrying stop",
+                        report.agent_id
+                    ),
+                )
+            })?
+            .backend(None)?;
         agent_stops.push(stop_agent_session(
             waap_root,
             &control_root,
@@ -219,10 +232,10 @@ mod tests {
         write_agent(dir.path(), "aa-test", "running");
         let mut report = load_agent_report(dir.path(), "aa-test").unwrap();
         for system in [
-            AgentSystem::Pi,
-            AgentSystem::Claude,
-            AgentSystem::Opencode,
-            AgentSystem::Codex,
+            None,
+            Some(AgentSystem::Claude),
+            Some(AgentSystem::Opencode),
+            Some(AgentSystem::Codex),
         ] {
             report.metadata.system = system;
             for status in ["running", "aborted", "completed"] {
@@ -589,18 +602,16 @@ mod tests {
         contender.try_lock().unwrap();
         contender.unlock().unwrap();
 
-        let error = super::super::prompt::decide_and_claim(
+        let error = crate::agent::prompt::prompt_agent(
             dir.path(),
-            &super::super::prompt::PromptRequest {
-                agent_id: "aa-test".into(),
-                delivery: crate::cli::Delivery::Start,
-                text: "not submitted".into(),
-                options: Default::default(),
-            },
-            |_, _| -> io::Result<()> { panic!("backend must not start") },
+            dir.path(),
+            || panic!("backend must not start"),
+            &crate::cli::OutputFormat::Json,
+            "aa-test",
+            crate::cli::Delivery::Start,
+            "not submitted",
         )
-        .err()
-        .unwrap();
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("no saved session"), "{error}");
     }
@@ -755,7 +766,8 @@ mod tests {
                 creation_date: "2026-06-18T15:00:34Z".to_string(),
                 status: "aborted".to_string(),
                 session_id: Some("ses_123".to_string()),
-                system: crate::agent::AgentSystem::Pi,
+                system: None,
+                options: Default::default(),
             },
             file_size: 456,
         }];
@@ -780,7 +792,9 @@ mod tests {
                             "creation_date": "2026-06-18T15:00:34Z",
                             "status": "aborted",
                             "session_id": "ses_123",
-                            "system": "pi",
+                            "system": null,
+                            "model": null,
+                            "reasoning_effort": null,
                         },
                         "file_size": 456,
                     }

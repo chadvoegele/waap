@@ -42,16 +42,16 @@ Agent metadata is stored in TOML frontmatter.
 name = "List Tickets Developer"
 creation_date = 2026-06-18T15:00:34Z
 status = "ready"  # ready, running, completed, failed, aborted
-session_id = "ses_9032dd..."  # add after agent is started
-system = "opencode"  # opencode, claude; add after agent is started
+system = "pi"  # pi, codex, claude, or opencode
+model = "gpt-6.2-sol"  # optional; Pi and Codex only
+reasoning_effort = "high"  # optional; Pi and Codex only
 +++
-
-# Purpose
-Implement code for `tt-list-tickets`
 ```
 
 Example:
 `${waap_data}/agents/aa-list-tickets-developer/agent.md`
+
+WAAP adds `session_id` when the backend provides one. Send instructions with `agent prompt` rather than storing them in the agent record.
 
 Agents should also keep a work log, recording any work done. 
 
@@ -172,40 +172,22 @@ Frontmatter is validated strictly: unknown fields outside the documented agent a
         - stdout: reports ticket ids
 
 ### waap agent
+
+See [Agent prompt delivery](agent-turns.md) for registration, routing, and lifecycle.
+
 - new
-    - Creates a new agent entry in `${waap_data}/agents/`
-    - Prepends TOML frontmatter in agent.md
-    - Appends agent.md contents from stdin
-    - Parameters
-        - Optional
-            - `--name`
-    - Streams
-        - stdin: write to agent markdown
-        - stdout: reports created agent path, metadata, and file size
-- run
-    - Persists the agent's `running` status before starting the harness
-    - Parameters
-        - Required
-            - `--agent-id`
-        - Optional
-            - `--system`  # agent system used to run the agent: opencode, claude. Defaults to opencode.
-    - Streams
-        - stdout: reports agent path, metadata
+    - Registers an agent with optional `--name`, `--system` (default: Pi), `--model`, and `--reasoning-effort`.
+    - Writes metadata and reports the agent ID without starting a session.
+- prompt
+    - Starts a turn or steers the active turn.
+    - Requires `--agent-id`; accepts `--delivery=start|steer|asap` (default: `asap`).
+    - Reads prompt text from redirected stdin or `--text`.
 - stop
-    - Stops running agents
-    - Marks their statuses as 'aborted'
-    - Parameters
-        - Optional
-            - `--agent-id`  # if not provided, all agents are stopped
+    - Requests cancellation. Omit `--agent-id` to target all running agents.
 - update
     - Updates an existing agent
-    - The agent name and id cannot be changed.
-    - Parameters
-        - Required
-            - `--agent-id`
-        - At least one of these
-            - `--set-status`
-            - `--set-session-id`
+    - Changes the display name without changing the ID.
+    - Requires `--agent-id` and `--set-name`.
     - Streams
         - stdout: reports updated agent path, metadata
 - get
@@ -226,19 +208,23 @@ Frontmatter is validated strictly: unknown fields outside the documented agent a
 
 ## Running Agents
 
-Agents can be run with different agent systems, selected with `waap agent run --system`. The chosen system and the resulting session id are recorded in the agent metadata.
+Select a backend with `waap agent new --system`. WAAP records the backend and its session ID in the agent metadata.
 
 ### Execution Directory
 
-`waap agent run` persists the agent's `running` status and chosen system in shared state before starting the backend. The backend starts at the root of the application checkout containing the invocation directory. The launcher does not create or remove Git worktrees; the [developer role instructions](../.agents/skills/waap/roles/developer/agent.md) manage isolation and integration.
+The start path of `waap agent prompt` persists `running` in shared state before starting the registered backend. The backend starts at the root of the application checkout containing the invocation directory. The launcher does not create or remove Git worktrees; the [developer role instructions](../.agents/skills/waap/roles/developer/agent.md) manage isolation and integration.
 
-### opencode (default)
+### Pi (default)
 
-opencode runs against a remote server through its authenticated HTTP API. `waap` creates the session against the canonical repository root with denied interactive permissions, establishes the repository-wide SSE event stream, then submits the common detailed-instruction prompt to `POST /session/{sessionID}/prompt_async`. The prompt uses `$OPENCODE_SERVER_MODEL` as `provider/model` or `provider/model/variant`, the `build` agent, and a text part. Recognized OpenCode reasoning variants (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`) are forwarded in the top-level `variant` field; without one, the field is omitted so the agent default applies. Other trailing segments remain part of slash-containing model IDs, consistent with the current models.dev catalog. Matching completed text, tool, step, and error events are forwarded as JSON lines; matching idle status completes the run.
+See [Pi agent system](pi-agent-system.md).
+
+### opencode
+
+opencode runs against a remote server through its authenticated HTTP API. `waap` creates the session against the canonical repository root with denied interactive permissions, establishes the repository-wide SSE event stream, then submits the prompt text to `POST /session/{sessionID}/prompt_async`. The prompt uses `$OPENCODE_SERVER_MODEL` as `provider/model` or `provider/model/variant`, the `build` agent, and a text part. Recognized OpenCode reasoning variants (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`) are forwarded in the top-level `variant` field; without one, the field is omitted so the agent default applies. Other trailing segments remain part of slash-containing model IDs, consistent with the current models.dev catalog. Matching completed text, tool, step, and error events are forwarded as JSON lines; matching idle status completes the run.
 
 ### claude
 
-claude runs as a local headless process (`claude -p`). `waap` mints the session id itself and passes it via `--session-id`. The goal is passed directly as the prompt. The model is optional and read from `$CLAUDE_MODEL`.
+claude runs as a local headless process (`claude -p`). `waap` mints the session id itself and passes it via `--session-id`. The prompt text is passed as an argument. The model is optional and read from `$CLAUDE_MODEL`.
 
 ```
 claude -p \
@@ -246,7 +232,7 @@ claude -p \
   --output-format json \
   --permission-mode bypassPermissions \
   --model "$CLAUDE_MODEL" \
-  "Complete when instructions in ${waap_data}/agents/${agent_id}/agent.md are satisfied"
+  -- "$prompt"
 ```
 
 ### codex
@@ -269,16 +255,16 @@ To start the waap software lifecyle, first run a planner agent to create tickets
 
 ```
 cd ${APP_REPO_ROOT}
-planner_id=$(cat .agents/skills/waap/roles/planner/agent.md | waap --output-format json agent new | jq -r '."agent-id"')
-waap agent run --agent-id ${planner_id}
+planner_id=$(waap --output-format json agent new | jq -er '.agent_id')
+waap agent prompt --agent-id "$planner_id" --delivery=start < .agents/skills/waap/roles/planner/agent.md
 ```
 
 Then select a ticket for an agent, insert it into the developer agent.md template, and create an agent with those instructions,
 ```
 cd ${APP_REPO_ROOT}
 # replace ${ticket_id} in .agents/skills/waap/roles/developer/agent.md to create resolved_developer_agent.md
-developer_id=$(cat resolved_developer_agent.md | waap --output-format json agent new | jq -r '."agent-id"')
-waap agent run --agent-id ${developer_id}
+developer_id=$(waap --output-format json agent new | jq -er '.agent_id')
+waap agent prompt --agent-id "$developer_id" --delivery=start < resolved_developer_agent.md
 ```
 
 Multiple developer agents can be run in parallel if there are enough tickets.

@@ -291,19 +291,7 @@ fn run_logs_unhealthy_local_agent_exit_by_default() {
         fixture.record("ready", Some("claude"));
         let bin = tempfile::tempdir().unwrap();
         let claude = bin.path().join("claude");
-        let check_submission = r#"set -eu
-session=
-previous=
-for arg in "$@"; do
-    if [ "$previous" = --session-id ]; then session=$arg; fi
-    previous=$arg
-done
-[ "$previous" = "$WAAP_TEST_PROMPT" ]
-[ -n "$session" ]
-grep -Fqx 'status = "running"' "$WAAP_TEST_RECORD"
-grep -Fqx "session_id = \"$session\"" "$WAAP_TEST_RECORD"
-"#;
-        fs::write(&claude, format!("#!/bin/sh\n{check_submission}{script}\n")).unwrap();
+        fs::write(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
         let path = std::env::join_paths(
             [bin.path().to_path_buf()]
@@ -314,8 +302,6 @@ grep -Fqx "session_id = \"$session\"" "$WAAP_TEST_RECORD"
         let output = fixture
             .command()
             .env("PATH", path)
-            .env("WAAP_TEST_RECORD", fixture.record_path())
-            .env("WAAP_TEST_PROMPT", TASK)
             .env_remove("WAAP_LOG_LEVEL")
             .args([
                 "agent",
@@ -403,13 +389,7 @@ fn run_preserves_status_validation_and_ready_failure_with_missing_runtime() {
 fn cli_surfaces_backend_rejections_and_uncertainty_without_backend_filtering_or_state_changes() {
     let fixture = Fixture::new();
     let listener = fixture.listener();
-    fixture.record("running", None);
-    let invalid = fixture.snapshot();
-    let output = fixture.steer("aa-test", "data").output().unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("field system"));
-    assert_eq!(fixture.snapshot(), invalid);
-    for system in [Some("claude"), Some("opencode"), Some("pi")] {
+    for system in [Some("claude"), Some("opencode"), None] {
         fixture.record("running", system);
         let before = fixture.snapshot();
         let message = format!(

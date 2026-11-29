@@ -10,8 +10,8 @@ use serde_json::json;
 
 use crate::frontmatter::{
     invalid_frontmatter_error, parse_frontmatter, parse_frontmatter_from_contents,
-    reject_unknown_fields, require_datetime, require_optional_string, require_string_choice,
-    serialize_record,
+    reject_unknown_fields, require_datetime, require_optional_string,
+    require_optional_string_choice, require_string_choice, serialize_record,
 };
 use crate::ids::{available_record_id, is_record_id};
 use crate::record::{markdown_body_after_frontmatter, WaapRecordKind};
@@ -46,7 +46,7 @@ static PI_ENV_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) use get::{load_agent_content, load_agent_report, print_agent_content_report};
 pub(crate) use list::{list_agents, print_agent_list};
 pub(crate) use new::{create_agent, print_created_agent_report};
-pub(crate) use prompt::{prompt_agent, read_prompt, PromptRequest};
+pub(crate) use prompt::{prompt_agent, read_prompt};
 pub(crate) use stop::{print_agent_stop_report, stop_agents_with_systems};
 pub(crate) use update::{print_updated_agent_report, update_agent};
 
@@ -56,7 +56,8 @@ pub(crate) struct AgentMetadata {
     pub(crate) creation_date: String,
     pub(crate) status: String,
     pub(crate) session_id: Option<String>,
-    pub(crate) system: AgentSystem,
+    pub(crate) system: Option<AgentSystem>,
+    pub(crate) options: AgentRunOptions,
 }
 
 impl AgentMetadata {
@@ -71,6 +72,8 @@ impl AgentMetadata {
                 "status",
                 "session_id",
                 "system",
+                "model",
+                "reasoning_effort",
             ],
             path,
             &mut errors,
@@ -81,7 +84,19 @@ impl AgentMetadata {
         require_optional_string(value, "role", path, &mut errors);
         require_string_choice(value, "status", &AgentStatus::labels(), path, &mut errors);
         require_optional_string(value, "session_id", path, &mut errors);
-        require_string_choice(value, "system", &AgentSystem::labels(), path, &mut errors);
+        require_optional_string_choice(value, "system", &AgentSystem::labels(), path, &mut errors);
+        require_optional_string(value, "model", path, &mut errors);
+        let effort = value
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .and_then(ReasoningEffort::parse);
+        if value.get("reasoning_effort").is_some() && effort.is_none() {
+            errors.push(format!(
+                "{} frontmatter field reasoning_effort must be one of {}",
+                path.display(),
+                ReasoningEffort::labels().join(", ")
+            ));
+        }
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -103,8 +118,14 @@ impl AgentMetadata {
             system: value
                 .get("system")
                 .and_then(Value::as_str)
-                .and_then(AgentSystem::parse)
-                .expect("validated system"),
+                .and_then(AgentSystem::parse),
+            options: AgentRunOptions {
+                model: value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                reasoning_effort: effort,
+            },
         })
     }
 
@@ -118,7 +139,18 @@ impl AgentMetadata {
         if let Some(session_id) = &self.session_id {
             lines.push_str(&format!("session_id = {}\n", toml_string(session_id)));
         }
-        lines.push_str(&format!("system = {}\n", toml_string(self.system.as_str())));
+        if let Some(system) = &self.system {
+            lines.push_str(&format!("system = {}\n", toml_string(system.as_str())));
+        }
+        if let Some(model) = &self.options.model {
+            lines.push_str(&format!("model = {}\n", toml_string(model)));
+        }
+        if let Some(effort) = self.options.reasoning_effort {
+            lines.push_str(&format!(
+                "reasoning_effort = {}\n",
+                toml_string(effort.as_str())
+            ));
+        }
         lines
     }
 }
@@ -320,35 +352,36 @@ pub(crate) struct AgentRunOptions {
 }
 
 impl AgentSystem {
-    fn backend(&self, options: Option<&AgentRunOptions>) -> io::Result<backend::Backend> {
-        if let Some(options) = options {
-            if options
-                .model
-                .as_deref()
-                .is_some_and(|model| model.trim().is_empty())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "model must not be empty",
-                ));
-            }
-            if !matches!(self, AgentSystem::Codex | AgentSystem::Pi) {
-                let option = if options.model.is_some() {
-                    Some("--model")
-                } else if options.reasoning_effort.is_some() {
-                    Some("--reasoning-effort")
-                } else {
-                    None
-                };
-                if let Some(option) = option {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{option} is only supported for agents registered with --system codex or pi"),
-                    ));
+    fn validate_options(&self, options: &AgentRunOptions) -> io::Result<()> {
+        let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if options
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err(invalid("model must not be empty"));
+        }
+        if !matches!(self, Self::Codex | Self::Pi) && *options != AgentRunOptions::default() {
+            return Err(invalid(
+                "--model and --reasoning-effort are only supported with --system codex or pi",
+            ));
+        }
+        if let Some(effort) = options.reasoning_effort {
+            match self {
+                Self::Codex => codex::validate_codex_effort(effort)?,
+                Self::Pi => {
+                    pi::validate_pi_effort(effort, "--reasoning-effort")?;
                 }
+                _ => (),
             }
         }
+        Ok(())
+    }
 
+    fn backend(&self, options: Option<&AgentRunOptions>) -> io::Result<backend::Backend> {
+        if let Some(options) = options {
+            self.validate_options(options)?;
+        }
         match self {
             AgentSystem::Opencode => Ok(backend::Backend::Opencode(match options {
                 Some(_) => opencode::OpencodeBackend::from_env()?,
@@ -408,7 +441,15 @@ pub(crate) fn print_agent_report_human(header: &str, report: &AgentReport) {
     }
     println!("Creation date: {}", report.metadata.creation_date);
     println!("Status: {}", report.metadata.status);
-    println!("System: {}", report.metadata.system.as_str());
+    if let Some(system) = &report.metadata.system {
+        println!("System: {}", system.as_str());
+    }
+    if let Some(model) = &report.metadata.options.model {
+        println!("Model: {model}");
+    }
+    if let Some(effort) = report.metadata.options.reasoning_effort {
+        println!("Reasoning effort: {}", effort.as_str());
+    }
     if let Some(session_id) = &report.metadata.session_id {
         println!("Session ID: {session_id}");
     }
@@ -424,7 +465,9 @@ pub(crate) fn agent_report_json(report: &AgentReport) -> serde_json::Value {
             "creation_date": report.metadata.creation_date,
             "status": report.metadata.status,
             "session_id": report.metadata.session_id,
-            "system": report.metadata.system.as_str(),
+            "system": report.metadata.system.as_ref().map(AgentSystem::as_str),
+            "model": report.metadata.options.model,
+            "reasoning_effort": report.metadata.options.reasoning_effort.map(ReasoningEffort::as_str),
         },
         "file_size": report.file_size,
     })
@@ -582,7 +625,8 @@ mod tests {
             creation_date: "2026-06-18T15:00:34Z".to_string(),
             status: "ready".to_string(),
             session_id: None,
-            system: AgentSystem::Pi,
+            system: None,
+            options: Default::default(),
         };
 
         transition_agent_status(&mut metadata, AgentStatus::Running).unwrap();
@@ -709,7 +753,8 @@ mod tests {
                 creation_date: "2026-06-18T15:00:34Z".to_string(),
                 status: "running".to_string(),
                 session_id: Some("ses_123".to_string()),
-                system: AgentSystem::Pi,
+                system: Some(AgentSystem::Pi),
+                options: Default::default(),
             },
             file_size: 456,
         };
@@ -725,6 +770,8 @@ mod tests {
                     "status": "running",
                     "session_id": "ses_123",
                     "system": "pi",
+                    "model": null,
+                    "reasoning_effort": null,
                 },
                 "file_size": 456,
             })

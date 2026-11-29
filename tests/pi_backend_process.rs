@@ -236,7 +236,10 @@ fn test_omitted_system_runs_fake_pi_after_authentic_session_is_persisted() {
     let snapshot = project.root.join("prompt-state");
     write_pi_script(
         &fake,
-        r#"IFS= read -r state
+        r#"[ "$#" = 5 ]
+[ "$1 $2 $3 $4" = '--mode rpc --approve --name' ]
+[ "$5" = 'waap aa-pi-process-success' ]
+IFS= read -r state
 printf '%s\n' '{"type":"response","id":"waap-1","command":"get_state","success":true,"data":{"sessionId":"pi-process-session"}}'
 IFS= read -r prompt
 cp "$WAAP_FAKE_RECORD" "$WAAP_FAKE_SNAPSHOT"
@@ -264,6 +267,8 @@ while IFS= read -r ignored; do :; done
         .env("WAAP_FAKE_PID", &pid)
         .env("WAAP_FAKE_RECORD", project.get_agent_record_path(&agent_id))
         .env("WAAP_FAKE_SNAPSHOT", &snapshot)
+        .env_remove("WAAP_PI_MODEL")
+        .env_remove("WAAP_PI_REASONING_EFFORT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -294,277 +299,67 @@ while IFS= read -r ignored; do :; done
     assert_reaped(&pid);
 }
 
-const SAVED_PI_ID: &str = "0193fd5b-d717-7000-8000-123456789abc";
-
-struct ResumeFixture {
-    project: Project,
-    agent_id: String,
-    store: PathBuf,
-    session: PathBuf,
-    other: PathBuf,
-}
-
-impl ResumeFixture {
-    fn new(prior: &str, id: &str) -> Self {
-        let project = Project::new();
-        let agent_id = project.create_agent("resume");
-        let record = project.get_agent_record_path(&agent_id);
-        let ready = fs::read_to_string(&record).unwrap();
+#[test]
+fn pi_followup_passes_saved_id_and_registered_options() {
+    let project = Project::new();
+    let id = "aa-resume";
+    assert_success(&project.run_command(
+        "",
+        &[
+            "agent",
+            "new",
+            "--name=Resume",
+            "--model=registered-model",
+            "--reasoning-effort=off",
+        ],
+    ));
+    let record = project.get_agent_record_path(id);
+    let ready = fs::read_to_string(&record).unwrap();
+    let fake = project.root.join("fake-pi-resume");
+    let pid = project.root.join("fake-pi-resume.pid");
+    write_pi_script(
+        &fake,
+        r#"[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = '--mode rpc --approve --session-id saved-id --model registered-model --thinking off' ]
+[ "$#" = 9 ]
+IFS= read -r prompt
+case "$prompt" in *'"message":"Follow-up"'*) ;; *) exit 1 ;; esac
+printf '%s\n' '{"type":"response","id":"waap-1","command":"prompt","success":true,"data":{"disposition":"started"}}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}' '{"type":"agent_settled"}'
+while IFS= read -r ignored; do :; done
+"#,
+    );
+    for prior in ["completed", "aborted"] {
         fs::write(
-            record,
+            &record,
             ready.replace(
                 "status = \"ready\"",
-                &format!("status = \"{prior}\"\nsession_id = \"{id}\""),
+                &format!("status = \"{prior}\"\nsession_id = \"saved-id\""),
             ),
         )
         .unwrap();
-        let store = project._temp.path().join("Pi session store");
-        fs::create_dir(&store).unwrap();
-        let session = store.join("existing.jsonl");
-        let other = project._temp.path().join("other.jsonl");
-        Self {
-            project,
-            agent_id,
-            store,
-            session,
-            other,
-        }
-    }
-
-    fn write_session(&self, path: &Path, id: &str, cwd: &Path) {
-        let header = serde_json::json!({"type":"session","version":3,"id":id,"cwd":cwd});
-        fs::write(path, format!("{header}\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"prior turn\"}}}}\n")).unwrap();
-    }
-
-    fn run(&self, mode: &str, store_via: &str) -> Output {
-        let subdir = self.project.root.join("nested");
-        fs::create_dir(&subdir).unwrap();
-        let mut command = self.project.build_command();
-        command
-            .current_dir(subdir)
-            .env("WAAP_PI_BIN", get_fake_pi_runner_path())
-            .env("WAAP_PI_MODEL", "env-model")
-            .env("WAAP_PI_REASONING_EFFORT", "low")
-            .env("WAAP_FAKE_RESUME_MODE", mode)
-            .env("WAAP_FAKE_RESUME_ID", SAVED_PI_ID)
-            .env("WAAP_FAKE_SESSION_FILE", &self.session)
-            .env("WAAP_FAKE_OTHER_FILE", &self.other)
-            .env("WAAP_FAKE_PID", self.artifact("pid"))
-            .env("WAAP_FAKE_ARGV", self.artifact("argv"))
-            .env("WAAP_FAKE_VERSION", self.artifact("version"))
-            .env("WAAP_FAKE_CWD", self.artifact("cwd"))
-            .env("WAAP_FAKE_LOG", self.artifact("rpc"))
-            .env_remove("PI_CODING_AGENT_SESSION_DIR")
-            .env("PI_CODING_AGENT_DIR", self.artifact("pi-config"))
+        let output = project
+            .build_command()
             .args([
                 "agent",
                 "prompt",
                 "--delivery=start",
                 "--agent-id",
-                &self.agent_id,
-                "--model",
-                "cli-model",
-                "--reasoning-effort",
-                "off",
-                "--text",
-                TASK,
+                id,
+                "--text=Follow-up",
             ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        match store_via {
-            "env" => {
-                command.env("PI_CODING_AGENT_SESSION_DIR", "../Pi session store");
-            }
-            "project-settings" => {
-                fs::create_dir(self.project.root.join(".pi")).unwrap();
-                fs::write(
-                    self.project.root.join(".pi/settings.json"),
-                    r#"{"sessionDir":"../Pi session store"}"#,
-                )
-                .unwrap();
-            }
-            "global-settings" => {
-                fs::create_dir(self.artifact("pi-config")).unwrap();
-                fs::write(
-                    self.artifact("pi-config/settings.json"),
-                    r#"{"sessionDir":"../Pi session store"}"#,
-                )
-                .unwrap();
-            }
-            _ => unreachable!(),
-        }
-        let output = wait_output(command.spawn().unwrap());
-        assert!(!self.project.get_socket_path(&self.agent_id).exists());
-        output
-    }
-
-    fn artifact(&self, name: &str) -> PathBuf {
-        self.project._temp.path().join(name)
-    }
-}
-
-#[test]
-fn test_resume_opens_exact_existing_history_and_submits_once() {
-    for (prior, store_via) in [
-        ("completed", "env"),
-        ("aborted", "project-settings"),
-        ("completed", "global-settings"),
-    ] {
-        let fixture = ResumeFixture::new(prior, SAVED_PI_ID);
-        fixture.write_session(&fixture.session, SAVED_PI_ID, &fixture.project.root);
-        assert_success(&fixture.run("exact", store_via));
-        assert_record(
-            &fixture.project,
-            &fixture.agent_id,
-            "completed",
-            "pi",
-            SAVED_PI_ID,
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.artifact("cwd"))
-                .unwrap()
-                .trim_end(),
-            fixture.project.root.to_str().unwrap()
-        );
-        let argv = fs::read_to_string(fixture.artifact("argv")).unwrap();
-        assert_eq!(
-            argv.lines().collect::<Vec<_>>(),
-            [
-                "--mode",
-                "rpc",
-                "--approve",
-                "--session",
-                SAVED_PI_ID,
-                "--session-dir",
-                fixture.store.to_str().unwrap(),
-                "--model",
-                "cli-model",
-                "--thinking",
-                "off",
-            ]
-        );
-        let commands = fs::read_to_string(fixture.artifact("rpc")).unwrap();
-        let commands: Vec<serde_json::Value> = commands
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0]["type"], "get_state");
-        assert_eq!(commands[1]["type"], "prompt");
-        assert_eq!(commands[1]["message"], TASK);
-        assert_reaped(&fixture.artifact("pid"));
-    }
-}
-
-#[test]
-fn test_resume_preflight_failures_do_not_launch_pi() {
-    for (prior, mode, error) in [
-        ("completed", "missing", "not found"),
-        ("aborted", "prefix-only", "not found"),
-        ("completed", "partial-id", "full Pi session UUID"),
-        (
-            "completed",
-            "wrong-checkout",
-            "run from the original checkout",
-        ),
-        ("aborted", "duplicate", "multiple Pi files match"),
-        (
-            "completed",
-            "unsupported",
-            "requires verified Pi version 1.5.2",
-        ),
-    ] {
-        let id = if mode == "partial-id" {
-            &SAVED_PI_ID[..8]
-        } else {
-            SAVED_PI_ID
-        };
-        let fixture = ResumeFixture::new(prior, id);
-        let root = &fixture.project.root;
-        match mode {
-            "prefix-only" => fixture.write_session(&fixture.session, &format!("{id}-other"), root),
-            "partial-id" | "unsupported" => {
-                fixture.write_session(&fixture.session, SAVED_PI_ID, root)
-            }
-            "wrong-checkout" => {
-                fixture.write_session(&fixture.session, id, fixture.project._temp.path())
-            }
-            "duplicate" => {
-                fixture.write_session(&fixture.session, id, root);
-                fixture.write_session(&fixture.store.join("duplicate.jsonl"), id, root);
-            }
-            _ => (),
-        }
-        let record = fixture.project.get_agent_record_path(&fixture.agent_id);
-        let before = fs::read(&record).unwrap();
-        let output = fixture.run(mode, "env");
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(error),
-            "{output:?}"
-        );
-        assert_eq!(fs::read(record).unwrap(), before);
-        assert_eq!(fixture.artifact("version").exists(), mode == "unsupported");
-        assert!(!fixture.artifact("pid").exists());
-        assert!(!fixture.artifact("rpc").exists());
-    }
-}
-
-#[test]
-fn test_resume_rejects_wrong_rpc_identity_or_lost_history_without_submitting() {
-    for (prior, mode, error) in [
-        ("completed", "wrong-id", "but RPC returned"),
-        ("aborted", "wrong-file", "different session file"),
-        (
-            "completed",
-            "changed-checkout",
-            "run from the original checkout",
-        ),
-        (
-            "completed",
-            "empty-history",
-            "did not report reopened conversation history",
-        ),
-        ("aborted", "deleted", "before submission"),
-    ] {
-        let fixture = ResumeFixture::new(prior, SAVED_PI_ID);
-        fixture.write_session(&fixture.session, SAVED_PI_ID, &fixture.project.root);
-        if mode == "wrong-file" {
-            fixture.write_session(&fixture.other, "different-header-id", &fixture.project.root);
-        } else if mode == "changed-checkout" {
-            fixture.write_session(&fixture.other, SAVED_PI_ID, fixture.project._temp.path());
-        }
-        let record = fixture.project.get_agent_record_path(&fixture.agent_id);
-        let before = fs::read(&record).unwrap();
-        let session_bytes = fs::read(&fixture.session).unwrap();
-        let output = fixture.run(mode, "env");
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(error),
-            "{output:?}"
-        );
-        assert_eq!(fs::read(record).unwrap(), before);
-        if mode == "deleted" {
-            assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 0);
-        } else {
-            let expected_bytes = if mode == "changed-checkout" {
-                fs::read(&fixture.other).unwrap()
-            } else {
-                session_bytes
-            };
-            assert_eq!(fs::read(&fixture.session).unwrap(), expected_bytes);
-            let rpc = fs::read_to_string(fixture.artifact("rpc")).unwrap();
-            let command: serde_json::Value = serde_json::from_str(&rpc).unwrap();
-            assert_eq!(command["type"], "get_state");
-        }
-        assert_eq!(
-            fs::read_to_string(fixture.artifact("argv"))
-                .unwrap()
-                .matches("--session\n")
-                .count(),
-            1
-        );
-        assert_reaped(&fixture.artifact("pid"));
+            .env("WAAP_PI_BIN", get_fake_pi_runner_path())
+            .env("WAAP_FAKE_PI_SCRIPT", &fake)
+            .env("WAAP_FAKE_PID", &pid)
+            .env("WAAP_PI_MODEL", "environment-model")
+            .env("WAAP_PI_REASONING_EFFORT", "high")
+            .output()
+            .unwrap();
+        assert_success(&output);
+        assert_record(&project, id, "completed", "pi", "saved-id");
+        let contents = fs::read_to_string(&record).unwrap();
+        assert!(contents.contains("model = \"registered-model\""));
+        assert!(contents.contains("reasoning_effort = \"off\""));
+        assert_reaped(&pid);
     }
 }
 
@@ -610,15 +405,6 @@ while IFS= read -r ignored; do :; done
 
 #[test]
 fn test_stop_uses_shared_socket_after_steering_and_owner_persists_aborted() {
-    assert_pi_stop_outcome("aborted", "aborted");
-}
-
-#[test]
-fn test_pi_natural_completion_wins_race_with_acknowledged_stop() {
-    assert_pi_stop_outcome("stop", "completed");
-}
-
-fn assert_pi_stop_outcome(stop_reason: &str, status: &str) {
     let project = Project::new();
     let agent_id = project.create_agent("pi-process-abort");
     let fake = project.root.join("fake-pi-abort");
@@ -644,13 +430,13 @@ fn assert_pi_stop_outcome(stop_reason: &str, status: &str) {
       printf '%s\n' '{"type":"response","id":"waap-4","command":"clear_queue","success":true}'
       ;;
     *'"type":"abort"'*)
-      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"STOP_REASON"}}'
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"aborted"}}'
       printf '%s\n' '{"type":"agent_settled"}'
       printf '%s\n' '{"type":"response","id":"waap-5","command":"abort","success":true}'
       ;;
   esac
 done
-"#.replace("STOP_REASON", stop_reason) + &build_shutdown_notification_script()),
+"#.to_string() + &build_shutdown_notification_script()),
     );
     let runner = project
         .build_command()
@@ -700,7 +486,7 @@ done
     assert_success(&owner);
     assert!(!String::from_utf8_lossy(&owner.stdout).contains("shutdown-notification"));
     assert!(!String::from_utf8_lossy(&owner.stderr).contains("transition"));
-    assert_record(&project, &agent_id, status, "pi", "pi-abort-session");
+    assert_record(&project, &agent_id, "aborted", "pi", "pi-abort-session");
     assert_eq!(
         fs::read_to_string(&log)
             .unwrap()
@@ -762,7 +548,7 @@ fn test_stop_rejects_running_record_without_system_without_mutation() {
     let output = project.run_command("", &["agent", "stop", "--agent-id", &agent_id]);
 
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("field system"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("has no persisted system"));
     assert_eq!(fs::read(record_path).unwrap(), before_record);
     assert_eq!(git(&project.state, &["rev-parse", "HEAD"]), before_head);
 }

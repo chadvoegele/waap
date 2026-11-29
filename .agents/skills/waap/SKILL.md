@@ -25,14 +25,19 @@ Next, register an agent and send it instructions that refer to the ticket. Put t
 
 ```sh
 agent_id=$(waap --output-format json agent new --system pi | jq -er '.agent_id')
+```
+
+This creates `${waap_data}/agents/<agent-id>/agent.md`. IDs start with `aa-` followed by the `--name` slug or eight lowercase hex characters. Use the returned ID.
+
+```sh
 waap agent prompt --agent-id "$agent_id" --delivery=start < task.md
 ```
 
-Registration writes metadata at `${waap_data}/agents/<agent-id>/agent.md`, without reading stdin or opening a session. IDs start with `aa-` and use the `--name` slug if provided, or eight lowercase hex characters otherwise. Always use the returned ID.
+This starts the turn with prompt text from stdin. Alternatively, pass `--text`.
 
-From another terminal, steer the active turn with `waap agent prompt --agent-id "$agent_id" --delivery=steer --text='Focus on keyboard navigation.'`. Steering supports Pi and Codex; Claude and OpenCode reject it. If the owner disappears or acceptance is unknown, inspect the agent before sending anything else; WAAP does not retry or reroute.
+Steer the active turn with `waap agent prompt --agent-id "$agent_id" --delivery=steer --text='Focus on keyboard navigation.'`.
 
-Stop the agent from another terminal, or omit `--agent-id` to stop all running agents in this repository:
+Stop the agent, or omit `--agent-id` to stop all running agents in this repository:
 
 ```sh
 waap agent stop --agent-id "$agent_id"
@@ -117,7 +122,7 @@ system = "pi"
 +++
 ```
 
-`system` is the backend selected at registration. WAAP adds `session_id` when it opens the backend session and keeps that ID across resumed turns. Prompts and backend turn IDs are not written to the record.
+`system` is the registered backend. WAAP saves `session_id` after the backend provides it. The optional `model` and `reasoning_effort` fields come from registration.
 
 ## CLI Reference
 
@@ -146,20 +151,22 @@ waap ticket update --ticket-id tt-example-feature --set-status in-progress
 waap ticket update --ticket-id tt-example-feature --set-status completed
 ```
 
-Register an agent, then send a role prompt. Choose `pi` (the default), `codex`, `claude`, or `opencode` at registration; the backend cannot be changed later.
+Register a planner and a developer. Choose `pi` (the default), `codex`, `claude`, or `opencode` at registration. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
 
 ```sh
 planner_id=$(waap --output-format json agent new --name Planner | jq -er '.agent_id')
-waap agent prompt --agent-id "$planner_id" --delivery=start < .agents/skills/waap/roles/planner/agent.md
-
-developer_id=$(waap --output-format json agent new --system codex | jq -er '.agent_id')
-waap agent prompt --agent-id "$developer_id" --delivery=start \
-  --model gpt-5.4 --reasoning-effort high < resolved-developer-agent.md
+developer_id=$(waap --output-format json agent new --system pi \
+  --model gpt-6.2-sol --reasoning-effort high | jq -er '.agent_id')
 ```
 
-`--model` and `--reasoning-effort` apply to starts only. If omitted, `--delivery` defaults to `asap`: start if possible, steer if `running`. Use explicit `start` or `steer` to avoid the other action. Use `--text` or redirected stdin; interactive and blank input are rejected. Queue and image input are not supported.
+Send the role prompts:
 
-A later start on a `completed` or `aborted` agent requires a saved session. Exact resume is supported by Pi 1.5.2 from the original launch checkout with the same session store. WAAP will not fork the session or replace missing history. A ready agent stopped before its first turn has no session; register another agent for a fresh start.
+```sh
+waap agent prompt --agent-id "$planner_id" --delivery=start < .agents/skills/waap/roles/planner/agent.md
+waap agent prompt --agent-id "$developer_id" --delivery=start < resolved-developer-agent.md
+```
+
+`--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID. Pi handles session lookup and may create a session if the ID is missing from its store.
 
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
@@ -200,7 +207,7 @@ To build a software factory, follow this loop:
 
 1. Draft a `spec.md` including any diagrams, or associated files describing the program.
 1. Create a planner ticket to create tickets for implementing the program. (`cat ticket.md | waap ticket new ...`)
-1. Register a planner and send it the planning instructions with `waap agent prompt --delivery=start`.
+1. Register a planner and send it the planning instructions with `waap agent prompt --agent-id "$planner_id" --delivery=start`.
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
     1. Register developers. (`waap agent new ...`)
     1. Send each developer its instructions. (`waap agent prompt --agent-id ... --delivery=start < task.md`)

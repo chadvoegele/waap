@@ -198,7 +198,11 @@ fn agent_and_ticket_commands_do_not_initialize_missing_state() {
     init_repo(dir.path());
 
     let agent = waap(dir.path(), "", &["agent", "new"]);
-    let ticket = waap(dir.path(), "", &["ticket", "new", "--name", "Task"]);
+    let ticket = waap(
+        dir.path(),
+        "# Ticket\n",
+        &["ticket", "new", "--name", "Task"],
+    );
 
     assert!(!agent.status.success());
     assert!(!ticket.status.success());
@@ -215,7 +219,11 @@ fn agent_and_ticket_commands_do_not_operate_on_invalid_state() {
     std::fs::create_dir_all(state_root(dir.path()).join("agents/invalid-agent")).unwrap();
 
     let agent = waap(dir.path(), "", &["agent", "new"]);
-    let ticket = waap(dir.path(), "", &["ticket", "new", "--name", "Task"]);
+    let ticket = waap(
+        dir.path(),
+        "# Ticket\n",
+        &["ticket", "new", "--name", "Task"],
+    );
 
     assert!(!agent.status.success());
     assert!(!ticket.status.success());

@@ -50,7 +50,7 @@ mod tests {
             assert_eq!(report.metadata.name.as_deref(), Some("New name\n雪"));
             assert_eq!(report.metadata.status, status);
             assert_eq!(report.metadata.creation_date, "2026-06-18T15:00:34Z");
-            assert_eq!(report.metadata.system, AgentSystem::Codex);
+            assert_eq!(report.metadata.system, Some(AgentSystem::Codex));
             assert_eq!(
                 report.metadata.session_id.as_deref(),
                 (status == "running").then_some("ses_new")

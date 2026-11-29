@@ -1,7 +1,7 @@
 +++
 status = "draft"
 created = 2026-10-20
-last_update = 2026-11-27
+last_update = 2026-11-28
 +++
 
 # Agent steering
@@ -15,8 +15,8 @@ Codex and Pi support native steering; Claude and OpenCode explicitly reject it.
 
 ## Context
 
-Codex runs through an app-server connection owned by the live `waap agent run`
-process. A separate CLI invocation cannot write to that connection directly.
+Codex runs through an app-server connection owned by the active turn's
+`waap agent prompt` process. A separate CLI invocation cannot write to that connection directly.
 Steering therefore needs a local control interface to the existing run process,
 which retains ownership of the Codex thread, active turn, and protocol stream.
 
@@ -42,11 +42,12 @@ which retains ownership of the Codex thread, active turn, and protocol stream.
 ### CLI
 
 ```sh
-waap agent steer --agent-id "$agentid" --prompt "$prompt"
+waap agent prompt --agent-id "$agentid" --delivery=steer --text "$prompt"
 ```
 
-Both flags are required. The prompt must contain at least one non-whitespace
-character. Validation must not trim or otherwise alter the submitted text.
+See [Agent prompt delivery](agent-turns.md) for input and routing. The prompt
+must contain at least one non-whitespace character. Validation must not trim
+or otherwise alter the submitted text.
 Multiline text, Unicode, quotes, and shell metacharacters must be preserved.
 The prompt is data, not a shell command.
 
@@ -58,8 +59,7 @@ than triggering lifecycle repair.
 
 The CLI and shared orchestration must support steering without backend-specific
 rejections. The live run must dispatch to its active backend run interface's
-steering method. Existing persisted backend selection and legacy default behavior
-must remain unchanged. Claude and OpenCode must implement that method by returning
+steering method. Claude and OpenCode return
 an unsupported error, surfaced as a nonzero CLI exit code with:
 
 ```text
@@ -69,9 +69,9 @@ steering not implemented for backend <backend>
 ### Delivery and acknowledgement
 
 The steering command must send the unchanged prompt to the live run process
-through a backend-neutral local control interface. Shared `agent run`
-orchestration owns the socket, message parsing, buffering, and responses, then
-calls the active backend run interface's steering method. The Codex implementation
+through a backend-neutral local control interface. The turn owner manages the
+socket, message parsing, buffering, and responses, then calls the active
+backend's steering method. The Codex implementation
 must submit it on its existing app-server connection using `turn/steer`
 with `threadId`, `expectedTurnId`, and a text `input` item. The expected turn ID
 must be the active turn owned by that run, not a new or resumed turn.
@@ -117,7 +117,7 @@ rejected definitively because that submission was not enqueued.
 
 ### Control socket and lifecycle
 
-Shared `waap agent run` orchestration must open a Unix-domain stream socket for
+The turn owner must open a Unix-domain stream socket for
 all backends. Claude and OpenCode requests reach their backend steering methods,
 which return the not-implemented error; higher layers must not special-case them.
 

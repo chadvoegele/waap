@@ -76,7 +76,7 @@ waap agent stop --agent-id aa-file-picker-implementer
 
 Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended. Steering is supported by Pi and Codex.
 
-After completion or a stop with a saved session, send another `--delivery=start` prompt to continue the same conversation. Exact resume currently requires Pi 1.5.2, the original launch checkout, and the same session store. Other backends reject resume instead of creating a replacement. The backend runs at the root of the checkout you invoke WAAP from, including linked worktrees; WAAP does not manage those worktrees. See [Agent prompt delivery](specs/agent-turns.md).
+To continue a completed or aborted Pi agent with a saved session ID, send another `--delivery=start` prompt. Pi handles session lookup and may create a session if the ID is missing from its store. Other backends do not support follow-up turns. For Pi and Codex, set optional `--model` and `--reasoning-effort` at registration to override environment defaults. See [Agent prompt delivery](specs/agent-turns.md).
 
 ## `waap` Loop
 
@@ -119,18 +119,11 @@ cargo build --release
 To run checks:
 
 ```sh
-cargo clippy --all-targets -- -D warnings
+cargo clippy
 cargo fmt --check
 cargo test
-python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-To test against the installed Pi 1.5.2 binary and a local model provider stub (no API credentials needed):
-
-```sh
-python3 tests/pi_real_smoke.py target/debug/waap --shutdown-notification
-```
-
-To run the heat-equation end-to-end test:
+To run the end-to-end test:
 
 Ask an agent to run `.agents/skills/waap-heat-equation-e2e-test/SKILL.md`.

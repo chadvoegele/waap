@@ -1,7 +1,7 @@
 +++
 status = "draft"
 created = 2026-10-20
-last_update = 2026-11-27
+last_update = 2026-11-28
 +++
 
 # Pi agent system
@@ -25,7 +25,7 @@ authoritative. Pi adds a backend and driver to those components.
 ## Goals
 
 - Obtain and persist an authentic Pi session ID before submitting task work.
-- Reopen that exact Pi session for later turns in the same checkout.
+- Pass the saved session ID back to Pi for later turns.
 - Preserve Pi model, reasoning, auth, resource discovery, and session behavior.
 - Forward assistant text and wait for session-level settlement.
 - Steer and stop live Pi through correlated native acknowledgements.
@@ -46,8 +46,7 @@ authoritative. Pi adds a backend and driver to those components.
 ```mermaid
 flowchart LR
   CLI[Prompt / stop CLI] --> Control[Shared control server]
-  CLI --> Open[Fresh / exact session open]
-  Open --> Driver[Pi owner driver]
+  CLI --> Driver[Pi owner driver]
   Control --> Dispatch[Bounded command dispatcher]
   Dispatch --> Driver
   Driver --> RPC[Pi native RPC process]
@@ -58,9 +57,9 @@ flowchart LR
 ```
 
 `pi.rs` owns startup and the Pi child, `pi/config.rs` handles invocation,
-`pi/resume.rs` verifies existing history, `pi/rpc.rs` handles JSONL and UI/text
-events, and `pi/session.rs` owns native command correlation and run state. These
-components run on the existing current-thread Tokio runtime.
+`pi/rpc.rs` handles JSONL and UI/text events, and `pi/session.rs` owns native
+command correlation and run state. They use the shared current-thread Tokio
+runtime.
 
 ### Configuration and invocation
 
@@ -70,16 +69,16 @@ A running record without a persisted system must fail stop with an invalid
 metadata error and no state change. Ready cancellation remains local and does
 not require a backend or socket.
 
-Pi and Codex accept `--model` and `--reasoning-effort`; Claude and OpenCode
-reject these options before state changes. Pi accepts `off`, `minimal`, `low`,
+Pi and Codex accept `agent new --model` and `--reasoning-effort`; Claude and
+OpenCode reject these options. Pi accepts `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, and `max`, forwards the value unchanged to
 `--thinking`, and rejects `none` and `ultra`.
 
 | Setting | Pi fallback | Precedence |
 | --- | --- | --- |
 | Executable | `WAAP_PI_BIN`, then `pi` | Environment |
-| Model | `WAAP_PI_MODEL`, then Pi's configured default | CLI first |
-| Reasoning | `WAAP_PI_REASONING_EFFORT`, then Pi's configured default | CLI first |
+| Model | `WAAP_PI_MODEL`, then Pi's configured default | Registered model first |
+| Reasoning | `WAAP_PI_REASONING_EFFORT`, then Pi's configured default | Registered effort first |
 
 Invalid or empty run configuration must fail before entering `running`. Stop
 constructs a configuration-free backend, so invalid run environment cannot
@@ -92,6 +91,9 @@ For a fresh session, start it without a session selector:
 pi --mode rpc --approve --name "waap <agent-id>" \
   [--model <model>] [--thinking <level>]
 ```
+
+When the agent has a saved ID, replace `--name` with `--session-id <id>`.
+Pi handles lookup and creation; WAAP does not inspect the history.
 
 Stdin and stdout are private protocol pipes; stderr is inherited. Session
 persistence stays enabled. `--approve` trusts project-local Pi resources for
@@ -106,11 +108,10 @@ records, or protocol diagnostics.
 ### Startup and task outcome
 
 [Agent turns](agent-turns.md) defines the CLI and ownership contract. Once the
-shared owner claims `running`, Pi startup sends `get_state` with a unique
-string ID and requires a matching successful response with nonempty
-`data.sessionId`. The owner persists the ID on a fresh turn, or verifies the
-saved ID on a resumed turn. It binds the shared control socket before submitting
-the prompt text.
+shared owner claims `running`, fresh Pi startup sends `get_state` with a unique
+string ID and saves the nonempty `data.sessionId` from its matching successful
+response. The owner binds the shared control socket before submitting the
+prompt text.
 
 The driver checks already queued stop intent and ready SIGINT/SIGTERM before
 the first prompt write. Such cancellation suppresses task submission and uses
@@ -141,30 +142,6 @@ Shared main behavior maps completed and intentionally aborted runs to owner
 exit zero, and errors/failed runs to nonzero. The owner performs cleanup before
 persisting the terminal status. The stop CLI never writes terminal state for a
 live Pi run.
-
-### Exact session resumption
-
-Pi Coding Agent **1.5.2** is verified for exact resume. From the original
-checkout (or any subdirectory of it), use the same Pi session store:
-
-```sh
-waap agent prompt --agent-id <id> --delivery=start --text 'Continue the review.'
-```
-
-WAAP must locate a unique existing Pi session file with the saved full UUID
-and a header whose cwd resolves to the launch checkout. It looks in Pi's
-configured session directory (`PI_CODING_AGENT_SESSION_DIR`, project/global
-`sessionDir`, or the default checkout-specific directory). Pi 1.5.2 opens that
-history with `--session <full UUID>` scoped to the preflighted store, and uses
-the session header's cwd for runtime tools. WAAP must verify the correlated
-RPC state reports the saved ID, the same existing file and loaded conversation
-history before publishing control or sending a prompt.
-
-A missing session, different checkout, unverified Pi version, or identity
-mismatch must fail before submission and restore the prior `completed` or
-`aborted` status without changing the saved ID. Shared WAAP state does not let
-Pi resume in a different checkout. Do not select a prefix, create a session,
-fork history, or replay it to work around an unavailable session.
 
 ### Steering
 
@@ -263,9 +240,9 @@ Target Pi Coding Agent 0.82.1 or newer with the documented RPC preflight,
 `agent_settled`, and UI contracts. The installed 1.0.0 implementation is the
 reference exercised during this refresh; the historical minimum needs separate
 verification before relying on it. Unknown protocol values fail explicitly.
-Pi auth and session files remain managed by Pi. No stored-state migration is
-required. Changing the CLI default requires an installed/authenticated Pi unless
-a different system is explicitly selected.
+Pi auth and session files remain managed by Pi. Follow-ups require a Pi
+version that supports `--session-id`. No stored-state migration is required.
+Pi is the default backend; select another backend at registration if needed.
 
 ## Verification
 
@@ -283,10 +260,8 @@ and socket cleanup. Existing Codex, Claude, and OpenCode tests must pass.
 
 The opt-in `tests/pi_real_smoke.py` runs the real installed Pi against a local
 SSE provider fixture, executes a tool that writes and commits a file, verifies
-steering reaches a later provider request, and stops a streaming run. After
-both completion and stop, it verifies exact recall and effective tool cwd in
-a new process launched from a linked checkout's subdirectory, rejection from
-another checkout, and failure when history is absent. It uses an isolated Pi
+steering reaches a later provider request, stops a streaming run, and verifies
+a follow-up sees the initial prompt in Pi's history. It uses an isolated Pi
 directory and no external credentials. Pass
 `--shutdown-notification` to exercise completion and stop with a real extension
 emitting a shutdown notification larger than pipe capacity. An authenticated

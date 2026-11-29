@@ -234,7 +234,9 @@ fn agent_run_uses_application_checkout_and_leaves_git_untouched() {
     fs::remove_file(root.join("backend.pid")).unwrap();
     let followup = waap(root, &args, "check-lifecycle");
     assert!(!followup.status.success(), "{followup:?}");
-    assert!(String::from_utf8_lossy(&followup.stderr).contains("does not support exact resume"));
+    assert!(
+        String::from_utf8_lossy(&followup.stderr).contains("codex does not support session resume")
+    );
     assert!(!root.join("backend.pid").exists());
     assert_eq!(
         fs::read_to_string(state.join("agents/aa-test/agent.md")).unwrap(),

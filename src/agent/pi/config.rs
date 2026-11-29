@@ -1,4 +1,3 @@
-use super::resume::ExactSession;
 use crate::agent::{AgentRunOptions, ReasoningEffort};
 use clap::ValueEnum;
 use std::env;
@@ -74,7 +73,10 @@ fn read_optional_pi_effort_env() -> io::Result<Option<ReasoningEffort>> {
     validate_pi_effort(effort, "WAAP_PI_REASONING_EFFORT").map(Some)
 }
 
-fn validate_pi_effort(effort: ReasoningEffort, source: &str) -> io::Result<ReasoningEffort> {
+pub(in crate::agent) fn validate_pi_effort(
+    effort: ReasoningEffort,
+    source: &str,
+) -> io::Result<ReasoningEffort> {
     if matches!(effort, ReasoningEffort::None | ReasoningEffort::Ultra) {
         return Err(build_invalid_input_error(format!(
             "{source} does not support {} for Pi; accepted values: {}",
@@ -102,18 +104,16 @@ pub(super) fn build_pi_command(
     config: &PiRunConfig,
     agent_id: &str,
     repository_root: &Path,
-    resume: Option<&ExactSession<'_>>,
+    session_id: Option<&str>,
 ) -> Command {
-    let mut command = build_base_command(config, repository_root);
-    command.args(["--mode", "rpc", "--approve"]);
-    if let Some(session) = resume {
-        // A missing explicit file path can initialize a new Pi session. Use
-        // the preflighted full ID in its store and do not rename the session.
-        command
-            .arg("--session")
-            .arg(session.id())
-            .arg("--session-dir")
-            .arg(session.directory());
+    let mut command = Command::new(&config.executable);
+    command
+        .arg("--mode")
+        .arg("rpc")
+        .arg("--approve")
+        .current_dir(repository_root);
+    if let Some(id) = session_id {
+        command.arg("--session-id").arg(id);
     } else {
         command.arg("--name").arg(format!("waap {agent_id}"));
     }
@@ -123,18 +123,6 @@ pub(super) fn build_pi_command(
     if let Some(effort) = config.reasoning_effort {
         command.arg("--thinking").arg(effort.as_str());
     }
-    command
-}
-
-pub(super) fn build_version_command(config: &PiRunConfig, repository_root: &Path) -> Command {
-    let mut command = build_base_command(config, repository_root);
-    command.arg("--version").stdin(std::process::Stdio::null());
-    command
-}
-
-fn build_base_command(config: &PiRunConfig, repository_root: &Path) -> Command {
-    let mut command = Command::new(&config.executable);
-    command.current_dir(repository_root);
     for name in [
         "PI_SESSION_ID",
         "PI_SESSION_FILE",

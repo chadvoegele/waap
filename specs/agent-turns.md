@@ -1,7 +1,7 @@
 +++
 status = "final"
 created = 2026-11-26
-last_update = 2026-11-27
+last_update = 2026-11-28
 +++
 
 # Agent prompt delivery
@@ -12,7 +12,7 @@ Use one WAAP command to send a prompt to an agent. The caller can start a turn, 
 
 ## Context
 
-Today, `agent new` stores a prompt in `agent.md`. `agent run` sends a reference to that file and only accepts a `ready` agent. This proposal supersedes those parts of the [main spec](spec.md) and [backend spec](agent-system-backend.md), and replaces the standalone CLI in the [steering spec](agent-steering.md). Existing live steering delivery and acknowledgement semantics still apply.
+This spec replaces storing prompts in `agent.md` and sending them with `agent run` or `agent steer`. Existing steering acknowledgements and stop behavior are unchanged.
 
 The [shared state directory](waap-state-worktree.md) and [execution directory](spec.md#execution-directory) already separate record storage from agent execution. WAAP does not manage Git for either; users may track state in Git, and the developer role manages its own execution worktree.
 
@@ -50,7 +50,7 @@ Prompt input ───→ Delivery routing ───→ Turn owner ───→ 
 
 ### Registration and input
 
-`agent new [--system <backend>] [--name <name>]` must generate and return a WAAP agent ID and write a metadata-only `agent.md` with `creation_date`, `status = "ready"`, and `system`. The default is Pi. Registration must not read stdin, start a backend, or assign a backend `session_id`.
+`agent new [--system <backend>] [--name <name>] [--model <model>] [--reasoning-effort <level>]` must return a WAAP agent ID and write a metadata-only `agent.md` with `creation_date`, `status = "ready"`, and `system`. The default backend is Pi. Pi and Codex accept model and effort settings; if supplied, store them as `model` and `reasoning_effort` and use them ahead of the backend's environment defaults on each start. Registration does not read stdin or open a session.
 
 Naming is unchanged. With `--name`, WAAP stores the supplied name in `name` and generates an `aa-` ID from its slug using the existing length and collision rules. Without `--name`, WAAP generates an `aa-` ID with eight random hexadecimal characters and omits `name`. Later commands address the agent by ID.
 
@@ -72,7 +72,7 @@ Starting a turn preserves backend output streaming. Do not add an output field o
 
 ### Starting and resuming turns
 
-For a `ready` agent, `start` must create a session on the registered backend, persist the adapter's session ID, and send the first prompt. For a `completed` or `aborted` agent, `start` must reopen the session identified by the stored `system` and `session_id` and send the prompt as a new turn. Missing metadata, a missing session, or an unsupported resume operation must result in an error, not a replacement session. WAAP must not require a backend to accept the WAAP agent ID as its session ID.
+Start on the registered backend and send the prompt. When the record has no session ID, persist the first ID from the backend. A `completed` or `aborted` agent must have a saved ID and a backend that supports follow-up turns. Pi is the only such backend. Pass a saved ID to Pi as `--session-id <id>` and leave it unchanged in WAAP state. Pi decides whether to open an existing session or create one; WAAP does not inspect its session store.
 
 Each WAAP process that starts a turn owns only that turn and exits after settlement. A follow-up uses a new WAAP process to resume the saved backend session. Backend turn IDs, when available, remain in memory and must not be written to WAAP state.
 
@@ -89,12 +89,11 @@ Each WAAP process that starts a turn owns only that turn and exits after settlem
 | `running` | `prompt` takes the `steer` path and delivers to the active turn. | `running` (unchanged) |
 | `running` | The turn finishes successfully. | `completed` |
 | `running` | `agent stop` or an interrupt cancels the active turn before it completes normally. | `aborted` |
-| `running` | First-session startup or turn execution fails. | `failed` |
-| `running` | A follow-up fails to reopen its saved session before submission. | Prior `completed` or `aborted` status |
+| `running` | Backend startup or turn execution fails. | `failed` |
 
-WAAP must claim `running` atomically under the shared state directory lock before starting backend work. Only one invocation may own a turn. Release the lock before backend work or waits on the live owner. Record changes use the existing atomic writes; these commands must not modify Git state or report commit hashes. The invocation that starts a turn stays attached until settlement and persists the actual outcome. Accepting a stop request alone does not end the turn; if natural completion wins the race, record `completed`. Stopping a `ready` agent leaves no session to resume. `agent stop` without an ID targets only `running` agents.
+WAAP must claim `running` atomically under the shared state directory lock before starting backend work. Only one invocation may own a turn. Release the lock before backend work or waits on the live owner. Record changes use the existing atomic writes; these commands must not modify Git state or report commit hashes. The invocation that starts a turn stays attached through cleanup and persists the backend outcome. Stopping a `ready` agent leaves no session to resume. `agent stop` without an ID targets only `running` agents.
 
-This table lists all lifecycle transitions. Rejected commands and metadata updates do not change status; `failed` has no outgoing transition in this release.
+Rejected commands do not change status; `failed` has no outgoing transition in this release. `agent update --set-name` changes the display name without changing the ID. Only lifecycle commands may write the status and session ID.
 
 ### Execution directory
 
@@ -102,9 +101,7 @@ Preserve the existing [launch behavior](spec.md#execution-directory): start the 
 
 ## Compatibility
 
-Backward compatibility with the previous agent record format and CLI structure is not required. No state migration, legacy record reader, or command aliases are required. `agent prompt` replaces `agent run` and `agent steer`; callers that require steering only must use `--delivery=steer`. Scripts must move prompt redirection from `new` to `prompt` and select the backend at `new`.
-
-Backend resume may ship incrementally. Pi is the proposed first backend; each backend must demonstrate exact-session resume before advertising support. Existing per-turn model and reasoning options should remain available when starting turns without changing the registered backend.
+`agent prompt` replaces `agent run` and `agent steer`; callers that require steering only must use `--delivery=steer`. Scripts must move prompt redirection from `new` to `prompt` and select the backend at `new`. Existing records without `system` remain readable. Register a new agent to start a turn if the old record has no registered backend.
 
 ## Future scope
 
@@ -113,11 +110,11 @@ Backend resume may ship incrementally. Pi is the proposed first backend; each ba
 ## Verification
 
 - Verify registration with and without `--name`, including stored names, slug collisions, and generated IDs. Verify that `new` records the explicit or default backend without reading stdin or opening a session.
-- Exercise every lifecycle transition, including stop before first start, natural completion racing a stop, and rollback after a failed reopen. Verify that steering, rejected commands, and metadata updates leave status unchanged.
+- Verify lifecycle transitions and that steering, rejected commands, and name updates leave status unchanged.
 - Verify exact text delivery from `--text` and redirected Markdown. Reject missing or blank input and `--image` without changing state. Verify no prompt content is written to `agent.md`.
-- Start a first turn, complete it, and start a follow-up. Verify that it recalls information from the first turn and preserves the session ID. Repeat after an explicit stop with a saved session ID.
+- Verify a fresh Pi turn persists the first ID. Verify a follow-up forwards the saved ID and preserves it in state. With real Pi and a local provider fixture, verify the follow-up uses the existing conversation.
 - Verify all three delivery modes against active and idle agents, including that omitting `--delivery` behaves like explicit `asap`. Verify that starting a turn streams backend output without adding a field or event announcing the selected delivery mode. Verify that `--delivery=queue` is rejected without changing state.
 - Verify that a replacement owner listening before the steering CLI connects is the target. If the connected owner exits while delivery is pending, verify that the CLI neither reconnects to a replacement owner nor starts a new turn.
-- Verify that concurrent requests cannot create overlapping turns, and that unavailable sessions and unsupported operations never create a replacement session.
+- Verify that concurrent requests cannot create overlapping turns and that a follow-up on an unsupported backend is rejected without a launch.
 - Verify registration and turn state changes in a plain state directory and a user-managed Git checkout with its index locked. Confirm that no Git index or ref changes and no commit hash appears in the reports.
 - Verify that first and later turns launched from a subdirectory of a linked checkout start at that checkout's root, resolve the shared state, and leave existing worktrees and branches untouched.

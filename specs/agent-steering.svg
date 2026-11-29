@@ -20,7 +20,7 @@
   <text x="30" y="67">Solid arrows: requests / reads. Dashed arrows: acknowledgements / errors.</text>
 
   <rect x="30" y="105" width="330" height="125" rx="8" class="box"/>
-  <text x="45" y="135" class="label">1. waap agent steer</text>
+  <text x="45" y="135" class="label">1. waap agent prompt</text>
   <text x="45" y="162">--agent-id ID --prompt TEXT</text>
   <text x="45" y="187">Validate ID, prompt, running status</text>
   <text x="45" y="212">Resolve repository + agent socket</text>
@@ -51,7 +51,7 @@
   <text x="205" y="273" class="small">All backends</text>
 
   <rect x="435" y="305" width="325" height="130" rx="8" class="box"/>
-  <text x="450" y="335" class="label">3. Existing waap agent run owner</text>
+  <text x="450" y="335" class="label">3. Active turn owner</text>
   <text x="450" y="363">Unix socket + NDJSON parser (new)</text>
   <text x="450" y="388">One caller; call backend steer(prompt)</text>
   <text x="450" y="413">Service requests while backend runs</text>

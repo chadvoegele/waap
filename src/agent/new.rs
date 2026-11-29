@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::agent::{
     agent_path, agent_report_json, available_agent_id, print_agent_report_human,
-    write_agent_record, AgentMetadata, AgentReport, AgentSystem,
+    write_agent_record, AgentMetadata, AgentReport, AgentRunOptions, AgentSystem,
 };
 use crate::cli::OutputFormat;
 use crate::record::WaapRecordKind;
@@ -21,7 +21,9 @@ pub(crate) fn create_agent(
     waap_root: &Path,
     name: Option<&str>,
     system: AgentSystem,
+    options: AgentRunOptions,
 ) -> io::Result<AgentReport> {
+    system.validate_options(&options)?;
     let _lock = crate::state::StateLock::acquire(waap_root)?;
     let agents_dir = WaapRecordKind::Agent.root_path(waap_root);
     let agent_id = available_agent_id(&agents_dir, name)?;
@@ -31,7 +33,8 @@ pub(crate) fn create_agent(
         creation_date: current_toml_datetime(),
         status: "ready".to_string(),
         session_id: None,
-        system,
+        system: Some(system),
+        options,
     };
     write_agent_record(waap_root, &agent_id, &metadata, "")?;
     let path = agent_path(waap_root, &agent_id);
@@ -60,7 +63,8 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".waap")).unwrap();
 
-        let report = create_agent(dir.path(), None, AgentSystem::default()).unwrap();
+        let report =
+            create_agent(dir.path(), None, AgentSystem::default(), Default::default()).unwrap();
         let contents = fs::read_to_string(&report.path).unwrap();
 
         assert!(is_agent_id(&report.agent_id));
@@ -79,9 +83,14 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".waap")).unwrap();
 
-        let report =
-            create_agent(dir.path(), Some("Custom Agent_123"), AgentSystem::Opencode).unwrap();
-        assert_eq!(report.metadata.system, AgentSystem::Opencode);
+        let report = create_agent(
+            dir.path(),
+            Some("Custom Agent_123"),
+            AgentSystem::Opencode,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(report.metadata.system, Some(AgentSystem::Opencode));
 
         assert_eq!(report.agent_id, "aa-custom-agent123");
         assert_eq!(report.metadata.name.as_deref(), Some("Custom Agent_123"));
@@ -94,7 +103,13 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join("agents/aa-custom-agent")).unwrap();
 
-        let report = create_agent(dir.path(), Some("Custom Agent"), AgentSystem::Pi).unwrap();
+        let report = create_agent(
+            dir.path(),
+            Some("Custom Agent"),
+            AgentSystem::Pi,
+            Default::default(),
+        )
+        .unwrap();
 
         assert!(report.agent_id.starts_with("aa-custom-agent-"));
         assert_eq!(report.agent_id.len(), "aa-custom-agent-".len() + 4);
@@ -104,9 +119,17 @@ mod tests {
     fn create_agent_caps_new_ids_without_invalidating_historical_records() {
         let dir = tempdir().unwrap();
         let name = "a".repeat(crate::ids::MAX_SLUG_LEN);
-        let first = create_agent(dir.path(), Some(&name), AgentSystem::Pi).unwrap();
-        let second = create_agent(dir.path(), Some(&name), AgentSystem::Pi).unwrap();
-        let longer = create_agent(dir.path(), Some(&"b".repeat(63)), AgentSystem::Pi).unwrap();
+        let first =
+            create_agent(dir.path(), Some(&name), AgentSystem::Pi, Default::default()).unwrap();
+        let second =
+            create_agent(dir.path(), Some(&name), AgentSystem::Pi, Default::default()).unwrap();
+        let longer = create_agent(
+            dir.path(),
+            Some(&"b".repeat(63)),
+            AgentSystem::Pi,
+            Default::default(),
+        )
+        .unwrap();
         assert_eq!(first.agent_id, format!("aa-{name}"));
         for report in [&first, &second, &longer] {
             assert_eq!(
@@ -127,7 +150,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".waap")).unwrap();
 
-        let report = create_agent(dir.path(), None, AgentSystem::Pi).unwrap();
+        let report = create_agent(dir.path(), None, AgentSystem::Pi, Default::default()).unwrap();
         let suffix = report.agent_id.strip_prefix("aa-").unwrap();
 
         assert_eq!(suffix.len(), 8);

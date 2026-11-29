@@ -9,7 +9,7 @@ use log::LevelFilter;
 use crate::agent::{
     create_agent, list_agents, load_agent_content, print_agent_content_report, print_agent_list,
     print_agent_stop_report, print_created_agent_report, print_updated_agent_report, prompt_agent,
-    read_prompt, stop_agents_with_systems, update_agent, AgentRunOptions, PromptRequest,
+    read_prompt, stop_agents_with_systems, update_agent, AgentRunOptions,
 };
 use crate::check::{check_waap, print_check_result};
 use crate::cli::{AgentCommand, Cli, Command, TicketCommand};
@@ -91,8 +91,17 @@ pub(crate) fn run() -> ExitCode {
             }
         }
         Command::Agent { command } => match command {
-            AgentCommand::New { name, system } => {
-                match create_agent(waap_root, name.as_deref(), system) {
+            AgentCommand::New {
+                name,
+                system,
+                model,
+                reasoning_effort,
+            } => {
+                let options = AgentRunOptions {
+                    model,
+                    reasoning_effort,
+                };
+                match create_agent(waap_root, name.as_deref(), system, options) {
                     Ok(report) => {
                         print_created_agent_report(&cli.output_format, &report);
                         ExitCode::SUCCESS
@@ -104,13 +113,7 @@ pub(crate) fn run() -> ExitCode {
                 agent_id,
                 delivery,
                 text,
-                model,
-                reasoning_effort,
             } => {
-                let options = AgentRunOptions {
-                    model,
-                    reasoning_effort,
-                };
                 let stdin = io::stdin();
                 let text = match read_prompt(text, stdin.is_terminal(), stdin.lock()) {
                     Ok(text) => text,
@@ -121,12 +124,9 @@ pub(crate) fn run() -> ExitCode {
                     waap_root,
                     || find_control_root(repository_root),
                     &cli.output_format,
-                    PromptRequest {
-                        agent_id,
-                        delivery,
-                        text,
-                        options,
-                    },
+                    &agent_id,
+                    delivery,
+                    &text,
                 ) {
                     Ok(status) => status,
                     Err(error) => command_error("failed to prompt agent", error),

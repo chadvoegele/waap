@@ -2,10 +2,9 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::backend::{AgentSessionRun, Backend, RunOutcome, SessionOpen, StartContext};
+use super::backend::{AgentSessionRun, Backend, RunOutcome, StartContext};
 use super::commands::CommandDispatcher;
 use super::control::{ControlServer, SocketListener, SocketPath};
-use super::prompt::StartPlan;
 use crate::agent::{
     agent_report_json, load_agent_report, print_agent_report_human, read_agent_record,
     transition_agent_status, write_agent_record, AgentReport, AgentStatus, AgentSystem,
@@ -21,44 +20,31 @@ fn print_run_agent_report(output_format: &OutputFormat, header: &str, report: &A
 }
 
 pub(super) fn own_turn(
-    repository_root: &Path,
     waap_root: &Path,
     control_root: io::Result<ControlRoot>,
     output_format: &OutputFormat,
-    plan: &StartPlan,
+    context: StartContext<'_>,
+    session_id: Option<&str>,
     backend: &mut Backend,
 ) -> io::Result<ExitCode> {
-    let id = &plan.agent_id;
+    let id = context.agent_id;
     let execution = execute_turn(
-        repository_root,
         waap_root,
         control_root,
         output_format,
-        plan,
+        context,
+        session_id,
         backend,
     );
     let (status, header, result) = match execution {
-        Execution::Finished(Ok(RunOutcome::Completed)) => (
+        Ok(RunOutcome::Completed) => (
             AgentStatus::Completed,
             "Completed agent",
             Ok(ExitCode::SUCCESS),
         ),
-        Execution::Finished(Ok(RunOutcome::Aborted)) => {
-            (AgentStatus::Aborted, "Aborted agent", Ok(ExitCode::SUCCESS))
-        }
-        Execution::Finished(Ok(RunOutcome::Failed(code))) => {
-            (AgentStatus::Failed, "Failed agent", Ok(code))
-        }
-        Execution::BeforeSubmission(error) if matches!(plan.open, SessionOpen::ResumeExact(_)) => {
-            let error = io::Error::new(
-                error.kind(),
-                format!("could not reopen session before submission: {error}"),
-            );
-            (plan.prior, "Restored agent status", Err(error))
-        }
-        Execution::BeforeSubmission(error) | Execution::Finished(Err(error)) => {
-            (AgentStatus::Failed, "Failed agent", Err(error))
-        }
+        Ok(RunOutcome::Aborted) => (AgentStatus::Aborted, "Aborted agent", Ok(ExitCode::SUCCESS)),
+        Ok(RunOutcome::Failed(code)) => (AgentStatus::Failed, "Failed agent", Ok(code)),
+        Err(error) => (AgentStatus::Failed, "Failed agent", Err(error)),
     };
     let settlement = persist_agent_status(waap_root, output_format, id, status, header);
     match (result, settlement) {
@@ -74,90 +60,46 @@ pub(super) fn own_turn(
     }
 }
 
-// Adapter open and local setup may not submit work. Once the runner is entered,
-// an error must not imply that the prompt is safe to send again.
-enum Execution {
-    BeforeSubmission(io::Error),
-    Finished(io::Result<RunOutcome>),
-}
-
 fn execute_turn(
-    repository_root: &Path,
     waap_root: &Path,
     control_root: io::Result<ControlRoot>,
     output_format: &OutputFormat,
-    plan: &StartPlan,
+    context: StartContext<'_>,
+    session_id: Option<&str>,
     backend: &mut Backend,
-) -> Execution {
-    let setup = || {
-        let report = load_agent_report(waap_root, &plan.agent_id)?;
-        print_run_agent_report(output_format, "Running agent", &report);
-        let repository_root = repository_root.canonicalize()?;
-        let socket_path = SocketPath::for_agent(&control_root?, &plan.agent_id)?;
-        Ok((repository_root, socket_path, super::runtime::new()?))
-    };
-    let (repository_root, socket_path, runtime) = match setup() {
-        Ok(setup) => setup,
-        Err(error) => return Execution::BeforeSubmission(error),
-    };
-    runtime.block_on(async {
+) -> io::Result<RunOutcome> {
+    let agent_id = context.agent_id;
+    let report = load_agent_report(waap_root, agent_id)?;
+    print_run_agent_report(output_format, "Running agent", &report);
+    let repository_root = context.repository_root.canonicalize()?;
+    let socket_path = SocketPath::for_agent(&control_root?, agent_id)?;
+    super::runtime::new()?.block_on(async {
         let (dispatcher, receiver) = CommandDispatcher::create_channel();
-        let mut session_run = match backend
-            .open(
-                &plan.open,
+        let mut session_run = backend
+            .start(
                 StartContext {
-                    agent_id: &plan.agent_id,
-                    prompt: &plan.prompt,
                     repository_root: &repository_root,
+                    ..context
                 },
+                session_id,
                 receiver,
             )
-            .await
-        {
-            Ok(session_run) => session_run,
-            Err(error) => return Execution::BeforeSubmission(error),
-        };
-        match prepare_control(
-            waap_root,
-            output_format,
-            plan,
-            &session_run.session_id,
-            socket_path,
-        ) {
-            Ok(listener) => Execution::Finished(
+            .await?;
+        let listener = (|| {
+            if session_id.is_none() {
+                update_agent_session(waap_root, output_format, agent_id, &session_run.session_id)?;
+            }
+            SocketListener::bind(socket_path)
+        })();
+        match listener {
+            Ok(listener) => {
                 AgentApp::new(session_run, ControlServer::new(listener, dispatcher))
                     .run()
-                    .await,
-            ),
-            Err(error) => {
-                let error = collapse_errors::<()>(Err(error), session_run.runner.cleanup().await)
-                    .unwrap_err();
-                Execution::BeforeSubmission(error)
+                    .await
             }
+            Err(error) => collapse_errors(Err(error), session_run.runner.cleanup().await),
         }
     })
-}
-
-fn prepare_control(
-    root: &Path,
-    output: &OutputFormat,
-    plan: &StartPlan,
-    session_id: &str,
-    socket_path: SocketPath,
-) -> io::Result<SocketListener> {
-    match &plan.open {
-        SessionOpen::Fresh => {
-            update_agent_session(root, output, &plan.agent_id, session_id, &plan.system)?
-        }
-        SessionOpen::ResumeExact(saved) if saved != session_id => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("expected saved session {saved}, adapter opened {session_id}"),
-            ))
-        }
-        SessionOpen::ResumeExact(_) => (),
-    }
-    SocketListener::bind(socket_path)
 }
 
 pub(super) fn collapse_errors<T>(
@@ -217,14 +159,7 @@ fn update_agent_session(
     output_format: &OutputFormat,
     agent_id: &str,
     session_id: &str,
-    system: &AgentSystem,
 ) -> io::Result<()> {
-    if session_id.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "adapter returned a blank session ID",
-        ));
-    }
     let report = {
         let _lock = crate::state::StateLock::acquire(waap_root)?;
         let (mut metadata, body) = read_agent_record(waap_root, agent_id)?;
@@ -240,23 +175,20 @@ fn update_agent_session(
                 format!("agent {agent_id} already has session id {existing_session_id}"),
             ));
         }
-        if &metadata.system != system {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "agent {agent_id} system mismatch: expected {}, got {}",
-                    metadata.system.as_str(),
-                    system.as_str()
-                ),
-            ));
-        }
         metadata.session_id = Some(session_id.to_string());
         write_agent_record(waap_root, agent_id, &metadata, &body)?;
         load_agent_report(waap_root, agent_id)?
     };
     print_run_agent_report(
         output_format,
-        &format!("{} session", system.as_str()),
+        &format!(
+            "{} session",
+            report
+                .metadata
+                .system
+                .as_ref()
+                .map_or("Agent", AgentSystem::as_str)
+        ),
         &report,
     );
     Ok(())
@@ -294,26 +226,16 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{collapse_errors, update_agent_session};
-    use crate::agent::backend::{fake::FakeBackend, Backend, RunOutcome};
-    use crate::agent::prompt::{decide_and_claim, prompt_agent, PromptRequest, Route};
+    use crate::agent::backend::{fake::FakeBackend, Backend, RunOutcome, StartContext};
+    use crate::agent::prompt::{decide_and_claim, prompt_agent, Route};
     use crate::agent::{
         agent_report_json, read_agent_record, transition_agent_status, write_agent_record,
-        AgentMetadata, AgentReport, AgentRunOptions, AgentStatus, AgentSystem, ReasoningEffort,
-        CODEX_ENV_LOCK, PI_ENV_LOCK,
+        AgentMetadata, AgentReport, AgentStatus, AgentSystem, CODEX_ENV_LOCK, PI_ENV_LOCK,
     };
     use crate::cli::{Delivery, OutputFormat};
     use crate::test_git::{init_repo_with_commit, run as git};
 
     const PROMPT: &str = "  # 雪\n\n'quoted' `$HOME`\n";
-
-    fn request(id: &str, options: AgentRunOptions) -> PromptRequest {
-        PromptRequest {
-            agent_id: id.into(),
-            delivery: Delivery::Start,
-            text: PROMPT.into(),
-            options,
-        }
-    }
 
     fn claim_and_run(
         repository_root: &Path,
@@ -323,15 +245,23 @@ mod tests {
         id: &str,
         backend: &mut Backend,
     ) -> std::io::Result<ExitCode> {
-        let Route::Start(plan, ()) = decide_and_claim(
-            root,
-            &request(id, AgentRunOptions::default()),
-            |_, _| Ok(()),
-        )?
+        let Route::Start { session_id, .. } =
+            decide_and_claim(root, id, Delivery::Start, |_, _| Ok(()))?
         else {
             unreachable!()
         };
-        super::own_turn(repository_root, root, control, output, &plan, backend)
+        super::own_turn(
+            root,
+            control,
+            output,
+            StartContext {
+                agent_id: id,
+                prompt: PROMPT,
+                repository_root,
+            },
+            session_id.as_deref(),
+            backend,
+        )
     }
 
     fn run_agent_with_backend(
@@ -429,110 +359,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_resume_distinguishes_open_setup_and_submission_failures() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
-        for prior in ["completed", "aborted"] {
-            for scenario in [
-                "unsupported",
-                "missing",
-                "mismatched",
-                "busy",
-                "submit",
-                "complete",
-                "cancel",
-            ] {
-                let dir = tempdir().unwrap();
-                init_repo_with_commit(dir.path());
-                let runtime = tempdir().unwrap();
-                fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
-                let control =
-                    crate::root::find_control_root_in(dir.path(), Some(runtime.path().as_os_str()))
-                        .unwrap();
-                let id = "aa-resume";
-                seed_agent_record(dir.path(), id, prior);
-                let (mut metadata, body) = read_agent_record(dir.path(), id).unwrap();
-                metadata.session_id = Some("saved".into());
-                write_agent_record(dir.path(), id, &metadata, &body).unwrap();
-                let mut backend = Backend::Fake(FakeBackend {
-                    supports_resume: scenario != "unsupported",
-                    session_id: if scenario == "mismatched" {
-                        "other"
-                    } else {
-                        "saved"
-                    }
-                    .into(),
-                    start_error: (scenario == "missing").then(|| "missing session".into()),
-                    wait_error: (scenario == "submit")
-                        .then(|| "submission acknowledgement lost".into()),
-                    cleanup_error: (scenario == "busy").then(|| "injected cleanup failure".into()),
-                    outcome: Some(if scenario == "cancel" {
-                        RunOutcome::Aborted
-                    } else {
-                        RunOutcome::Completed
-                    }),
-                    ..FakeBackend::default()
-                });
-                let socket = super::SocketPath::for_agent(&control, id).unwrap();
-                let _busy = (scenario == "busy").then(|| {
-                    fs::create_dir_all(socket.as_path().parent().unwrap()).unwrap();
-                    UnixListener::bind(socket.as_path()).unwrap()
-                });
-                let result = claim_and_run(
-                    dir.path(),
-                    dir.path(),
-                    Ok(control),
-                    &OutputFormat::Json,
-                    id,
-                    &mut backend,
-                );
-                let (expected, diagnostic, submitted, cleaned) = match scenario {
-                    "unsupported" => (prior, "does not support exact resume", false, false),
-                    "missing" => (prior, "missing session", false, false),
-                    "mismatched" => (prior, "expected saved session saved", false, true),
-                    "busy" => (
-                        prior,
-                        "cleanup also failed: injected cleanup failure",
-                        false,
-                        true,
-                    ),
-                    "submit" => ("failed", "submission acknowledgement lost", true, true),
-                    "complete" => ("completed", "", true, true),
-                    "cancel" => ("aborted", "", true, true),
-                    _ => unreachable!(),
-                };
-                if diagnostic.is_empty() {
-                    assert_eq!(result.unwrap(), ExitCode::SUCCESS);
-                } else {
-                    assert!(result.unwrap_err().to_string().contains(diagnostic));
-                }
-                assert_eq!(socket.as_path().exists(), scenario == "busy");
-                assert!(backend.fake().start_calls.is_empty());
-                assert_eq!(
-                    backend.fake().resume_calls.as_slice(),
-                    if scenario == "unsupported" {
-                        &[][..]
-                    } else {
-                        &["saved"][..]
-                    }
-                );
-                assert_eq!(
-                    backend.fake().wait_calls.load(Ordering::SeqCst),
-                    usize::from(submitted)
-                );
-                assert_eq!(
-                    backend.fake().cleanup_calls.load(Ordering::SeqCst),
-                    usize::from(cleaned)
-                );
-                let (metadata, _) = read_agent_record(dir.path(), id).unwrap();
-                assert_eq!(metadata.status, expected);
-                assert_eq!(metadata.session_id.as_deref(), Some("saved"));
-                assert_eq!(metadata.system, AgentSystem::Codex);
-            }
-        }
-    }
-
-    #[test]
     fn wait_panic_persists_failure() {
         let mut backend = Backend::Fake(FakeBackend {
             wait_action: Some(Box::new(|| panic!("wait failed"))),
@@ -615,7 +441,8 @@ mod tests {
                 creation_date: "2026-06-18T15:00:34Z".to_string(),
                 status: "running".to_string(),
                 session_id: Some("ses_abc123".to_string()),
-                system: AgentSystem::Codex,
+                system: Some(AgentSystem::Codex),
+                options: Default::default(),
             },
             file_size: 512,
         };
@@ -635,6 +462,8 @@ mod tests {
                     "status": "running",
                     "session_id": "ses_abc123",
                     "system": "codex",
+                    "model": null,
+                    "reasoning_effort": null,
                 },
                 "file_size": 512,
             })
@@ -643,7 +472,7 @@ mod tests {
 
     fn set_system(root: &Path, id: &str, system: AgentSystem) {
         let (mut metadata, body) = read_agent_record(root, id).unwrap();
-        metadata.system = system;
+        metadata.system = Some(system);
         write_agent_record(root, id, &metadata, &body).unwrap();
     }
 
@@ -674,7 +503,8 @@ mod tests {
 
         let error = decide_and_claim(
             dir.path(),
-            &request(agent_id, AgentRunOptions::default()),
+            agent_id,
+            Delivery::Start,
             |_, _| -> std::io::Result<()> { panic!("must not configure") },
         )
         .err()
@@ -769,7 +599,9 @@ mod tests {
             dir.path(),
             || panic!("must reject before resolving control root"),
             &OutputFormat::Json,
-            request(agent_id, AgentRunOptions::default()),
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -805,7 +637,9 @@ mod tests {
             dir.path(),
             || panic!("must reject before resolving control root"),
             &OutputFormat::Json,
-            request(agent_id, AgentRunOptions::default()),
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -818,48 +652,6 @@ mod tests {
             match value {
                 Some(value) => std::env::set_var(name, value),
                 None => std::env::remove_var(name),
-            }
-        }
-    }
-
-    #[test]
-    fn pi_and_codex_options_are_rejected_before_other_system_state_changes() {
-        let cases = [
-            AgentRunOptions {
-                model: Some("gpt-5.4".to_string()),
-                reasoning_effort: None,
-            },
-            AgentRunOptions {
-                model: None,
-                reasoning_effort: Some(ReasoningEffort::High),
-            },
-        ];
-
-        for system in [AgentSystem::Opencode, AgentSystem::Claude] {
-            for options in &cases {
-                let dir = tempdir().unwrap();
-                init_repo_with_commit(dir.path());
-                let agent_id = "aa-00000001";
-                seed_agent_record(dir.path(), agent_id, "ready");
-                set_system(dir.path(), agent_id, system.clone());
-
-                let error = prompt_agent(
-                    dir.path(),
-                    dir.path(),
-                    || panic!("must reject before resolving control root"),
-                    &OutputFormat::Json,
-                    request(agent_id, options.clone()),
-                )
-                .unwrap_err();
-
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-                assert!(error
-                    .to_string()
-                    .contains("registered with --system codex or pi"));
-                assert_eq!(
-                    read_agent_record(dir.path(), agent_id).unwrap().0.status,
-                    "ready"
-                );
             }
         }
     }
@@ -879,7 +671,9 @@ mod tests {
             dir.path(),
             || panic!("must reject before resolving control root"),
             &OutputFormat::Json,
-            request(agent_id, AgentRunOptions::default()),
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -912,7 +706,9 @@ mod tests {
             dir.path(),
             || panic!("must reject before resolving control root"),
             &OutputFormat::Json,
-            request(agent_id, AgentRunOptions::default()),
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -965,7 +761,7 @@ mod tests {
 
             let (metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();
             assert_eq!(metadata.status, "completed");
-            assert_eq!(metadata.system, system);
+            assert_eq!(metadata.system, Some(system));
             assert_eq!(metadata.session_id.as_deref(), Some("ses_started"));
         }
     }
@@ -1155,41 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn run_agent_session_persistence_error_persists_failed_status() {
-        let dir = tempdir().unwrap();
-        init_repo_with_commit(dir.path());
-        let agent_id = "aa-00000001";
-        seed_agent_record(dir.path(), agent_id, "ready");
-        let root = dir.path().to_path_buf();
-        let mut backend = Backend::Fake(FakeBackend {
-            open_action: Some(Box::new(move || {
-                let (mut metadata, body) = read_agent_record(&root, agent_id)?;
-                assert_eq!(metadata.status, "running");
-                metadata.session_id = Some("ses_existing".to_string());
-                write_agent_record(&root, agent_id, &metadata, &body)
-            })),
-            ..FakeBackend::default()
-        });
-
-        let error = run_agent_with_backend(
-            dir.path(),
-            dir.path(),
-            &OutputFormat::Json,
-            agent_id,
-            &mut backend,
-        )
-        .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("already has session id ses_existing"));
-        let metadata = read_agent_record(dir.path(), agent_id).unwrap().0;
-        assert_eq!(metadata.status, "failed");
-        assert_eq!(metadata.session_id.as_deref(), Some("ses_existing"));
-        assert_eq!(backend.fake().wait_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
     fn run_agent_wait_error_occurs_after_session_persistence() {
         let dir = tempdir().unwrap();
         init_repo_with_commit(dir.path());
@@ -1354,13 +1115,8 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "ready");
         assert!(matches!(
-            decide_and_claim(
-                dir.path(),
-                &request(agent_id, AgentRunOptions::default()),
-                |_, _| Ok(())
-            )
-            .unwrap(),
-            Route::Start(..)
+            decide_and_claim(dir.path(), agent_id, Delivery::Start, |_, _| Ok(())).unwrap(),
+            Route::Start { .. }
         ));
         assert_eq!(
             read_agent_record(dir.path(), agent_id).unwrap().0.status,
@@ -1380,30 +1136,18 @@ mod tests {
             let agent_id = "aa-00000001";
             seed_agent_record(dir.path(), agent_id, "ready");
             let (mut metadata, body) = read_agent_record(dir.path(), agent_id).unwrap();
-            metadata.system = system.clone();
+            metadata.system = Some(system.clone());
 
             write_agent_record(dir.path(), agent_id, &metadata, &body).unwrap();
             assert!(matches!(
-                decide_and_claim(
-                    dir.path(),
-                    &request(agent_id, AgentRunOptions::default()),
-                    |_, _| Ok(())
-                )
-                .unwrap(),
-                Route::Start(..)
+                decide_and_claim(dir.path(), agent_id, Delivery::Start, |_, _| Ok(())).unwrap(),
+                Route::Start { .. }
             ));
-            update_agent_session(
-                dir.path(),
-                &OutputFormat::Json,
-                agent_id,
-                session_id,
-                &system,
-            )
-            .unwrap();
+            update_agent_session(dir.path(), &OutputFormat::Json, agent_id, session_id).unwrap();
 
             let (main_metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();
             assert_eq!(main_metadata.status, "running");
-            assert_eq!(main_metadata.system, system);
+            assert_eq!(main_metadata.system, Some(system));
             assert_eq!(main_metadata.session_id.as_deref(), Some(session_id));
         }
     }
@@ -1529,7 +1273,7 @@ mod tests {
         let (mut metadata, body) = read_agent_record(dir.path(), agent_id).unwrap();
         let session_id = "ses_test123".to_string();
         metadata.session_id = Some(session_id.clone());
-        metadata.system = AgentSystem::Claude;
+        metadata.system = Some(AgentSystem::Claude);
         metadata.status = "running".to_string();
         crate::agent::write_agent_record(dir.path(), agent_id, &metadata, &body).unwrap();
 
@@ -1552,14 +1296,7 @@ mod tests {
         let agent_id = "aa-00000001";
         let path = seed_agent_record(dir.path(), agent_id, "running");
 
-        update_agent_session(
-            dir.path(),
-            &OutputFormat::Json,
-            agent_id,
-            "th_abc123",
-            &AgentSystem::Codex,
-        )
-        .unwrap();
+        update_agent_session(dir.path(), &OutputFormat::Json, agent_id, "th_abc123").unwrap();
 
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("status = \"running\"\n"));
@@ -1574,14 +1311,8 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "ready");
 
-        let error = update_agent_session(
-            dir.path(),
-            &OutputFormat::Json,
-            agent_id,
-            "th_abc123",
-            &AgentSystem::Codex,
-        )
-        .unwrap_err();
+        let error = update_agent_session(dir.path(), &OutputFormat::Json, agent_id, "th_abc123")
+            .unwrap_err();
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("must be running"));
@@ -1598,25 +1329,12 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "running");
 
-        update_agent_session(
-            dir.path(),
-            &OutputFormat::Json,
-            agent_id,
-            "th_abc123",
-            &AgentSystem::Codex,
-        )
-        .unwrap();
+        update_agent_session(dir.path(), &OutputFormat::Json, agent_id, "th_abc123").unwrap();
         let head_after_first = git(dir.path(), &["rev-parse", "HEAD"]);
 
         for session_id in ["th_abc123", "th_different"] {
-            let error = update_agent_session(
-                dir.path(),
-                &OutputFormat::Json,
-                agent_id,
-                session_id,
-                &AgentSystem::Codex,
-            )
-            .unwrap_err();
+            let error = update_agent_session(dir.path(), &OutputFormat::Json, agent_id, session_id)
+                .unwrap_err();
 
             assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
             assert_eq!(
@@ -1628,57 +1346,17 @@ mod tests {
     }
 
     #[test]
-    fn update_agent_session_rejects_conflicting_system_without_committing() {
-        let dir = tempdir().unwrap();
-        init_repo_with_commit(dir.path());
-        let agent_id = "aa-00000001";
-        seed_agent_record(dir.path(), agent_id, "running");
-        let (mut metadata, body) = read_agent_record(dir.path(), agent_id).unwrap();
-        metadata.system = AgentSystem::Claude;
-        crate::agent::write_agent_record(dir.path(), agent_id, &metadata, &body).unwrap();
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-q", "-m", "seed agent system"]);
-        let head_before = git(dir.path(), &["rev-parse", "HEAD"]);
-
-        let error = update_agent_session(
-            dir.path(),
-            &OutputFormat::Json,
-            agent_id,
-            "th_abc123",
-            &AgentSystem::Codex,
-        )
-        .unwrap_err();
-
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            format!("agent {agent_id} system mismatch: expected claude, got codex")
-        );
-        assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), head_before);
-        let (metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();
-        assert_eq!(metadata.session_id, None);
-        assert_eq!(metadata.system, AgentSystem::Claude);
-    }
-
-    #[test]
     fn update_agent_session_accepts_matching_system_without_session_id() {
         let dir = tempdir().unwrap();
         init_repo_with_commit(dir.path());
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "running");
 
-        update_agent_session(
-            dir.path(),
-            &OutputFormat::Json,
-            agent_id,
-            "th_abc123",
-            &AgentSystem::Codex,
-        )
-        .unwrap();
+        update_agent_session(dir.path(), &OutputFormat::Json, agent_id, "th_abc123").unwrap();
 
         let (metadata, _) = read_agent_record(dir.path(), agent_id).unwrap();
         assert_eq!(metadata.session_id.as_deref(), Some("th_abc123"));
-        assert_eq!(metadata.system, AgentSystem::Codex);
+        assert_eq!(metadata.system, Some(AgentSystem::Codex));
     }
 
     fn abort_agent(root: &Path, agent_id: &str) -> std::io::Result<()> {
