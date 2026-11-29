@@ -2,9 +2,11 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
+use serde_json::json;
+
 use super::backend::{AgentSessionRun, Backend, RunOutcome, StartContext};
 use super::commands::CommandDispatcher;
-use super::control::{ControlServer, SocketListener, SocketPath};
+use super::control::{client::ControlClient, ControlServer, SocketListener, SocketPath};
 use super::process::collapse_errors;
 use super::{
     agent_report_json, load_agent_metadata, load_agent_report, print_agent_report_human,
@@ -96,8 +98,8 @@ pub(crate) fn prompt_agent(
 ) -> io::Result<ExitCode> {
     match route_prompt(root, agent_id, delivery)? {
         Route::Steer => {
-            super::steer::steer_agent(control, agent_id, text)?;
-            super::steer::print_steering_report(output, agent_id);
+            steer_agent(control, agent_id, text)?;
+            print_steering_report(output, agent_id);
             Ok(ExitCode::SUCCESS)
         }
         Route::Start {
@@ -115,6 +117,27 @@ pub(crate) fn prompt_agent(
             session_id.as_deref(),
             &mut backend,
         ),
+    }
+}
+
+fn steer_agent(
+    control_root: io::Result<ControlRoot>,
+    agent_id: &str,
+    prompt: &str,
+) -> io::Result<()> {
+    let path = SocketPath::for_agent(&control_root?, agent_id)?;
+    super::runtime::new()?.block_on(async {
+        ControlClient::connect(path.as_path())
+            .await?
+            .steer(prompt)
+            .await
+    })
+}
+
+fn print_steering_report(format: &OutputFormat, agent_id: &str) {
+    match format {
+        OutputFormat::Json => println!("{}", json!({"agent_id": agent_id, "accepted": true})),
+        OutputFormat::HumanReadable => println!("Steering accepted for agent {agent_id}"),
     }
 }
 

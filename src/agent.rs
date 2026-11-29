@@ -30,7 +30,6 @@ mod pi;
 mod process;
 mod prompt;
 mod runtime;
-mod steer;
 mod stop;
 mod unsupported_commands;
 
