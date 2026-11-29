@@ -85,7 +85,7 @@ waap agent prompt --agent-id aa-file-picker-implementer --delivery=steer \
 waap agent stop --agent-id aa-file-picker-implementer
 ```
 
-Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended. Steering is supported by Pi and Codex.
+Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended.
 
 After the turn ends, resume a Pi session by sending another `waap agent prompt` with the same agent ID.
 
