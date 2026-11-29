@@ -13,6 +13,7 @@ use super::backend::{
     AbortContext, AbortOutcome, AgentSessionRun, RunOutcome, Runner, StartContext,
 };
 use super::commands::Command;
+use super::AgentRunOptions;
 
 #[derive(Default)]
 pub(super) struct OpencodeBackend {
@@ -20,6 +21,10 @@ pub(super) struct OpencodeBackend {
 }
 
 impl OpencodeBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        options.reject_overrides()
+    }
+
     pub(super) fn from_env() -> io::Result<Self> {
         Ok(Self {
             config: Some(opencode_run_config_from_env()?),

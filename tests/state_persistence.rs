@@ -192,6 +192,12 @@ fn invalid_registration_options_do_not_create_records() {
             "only supported with --system codex or pi",
         ),
         (
+            "opencode",
+            "--reasoning-effort=high",
+            "only supported with --system codex or pi",
+        ),
+        ("pi", "--model= ", "model must not be empty"),
+        (
             "pi",
             "--reasoning-effort=ultra",
             "does not support ultra for Pi",

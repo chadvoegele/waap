@@ -37,6 +37,12 @@ pub(super) struct CodexBackend {
 }
 
 impl CodexBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        options
+            .reasoning_effort
+            .map_or(Ok(()), validate_codex_effort)
+    }
+
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         use super::control::{client::ControlClient, SocketPath};
         let root = context
@@ -192,7 +198,7 @@ fn get_codex_reasoning_effort_from_env() -> io::Result<Option<ReasoningEffort>> 
     }
 }
 
-pub(super) fn validate_codex_effort(effort: ReasoningEffort) -> io::Result<()> {
+fn validate_codex_effort(effort: ReasoningEffort) -> io::Result<()> {
     if effort == ReasoningEffort::Off {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -206,9 +212,7 @@ pub(super) fn validate_codex_effort(effort: ReasoningEffort) -> io::Result<()> {
 }
 
 fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig> {
-    if let Some(effort) = options.reasoning_effort {
-        validate_codex_effort(effort)?;
-    }
+    CodexBackend::validate_options(options)?;
     let model = options.model.clone().or_else(|| {
         env::var("CODEX_MODEL")
             .ok()

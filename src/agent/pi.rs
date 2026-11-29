@@ -18,7 +18,6 @@ use config::{build_pi_command, PiRunConfig};
 use rpc::PiClient;
 
 mod config;
-pub(super) use config::validate_pi_effort;
 mod rpc;
 mod session;
 
@@ -30,6 +29,10 @@ pub(super) struct PiBackend {
 }
 
 impl PiBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        PiRunConfig::validate_options(options)
+    }
+
     pub(super) fn load_from_env(options: &AgentRunOptions) -> io::Result<Self> {
         Ok(Self {
             config: PiRunConfig::load_from_env(options)?,

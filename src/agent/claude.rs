@@ -12,12 +12,17 @@ use super::backend::{
     AbortContext, AbortOutcome, AgentSessionRun, RunOutcome, Runner, StartContext,
 };
 use super::commands::Command;
+use super::AgentRunOptions;
 
 pub(super) struct ClaudeBackend {
     config: ClaudeRunConfig,
 }
 
 impl ClaudeBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        options.reject_overrides()
+    }
+
     pub(super) fn from_env() -> Self {
         Self {
             config: claude_run_config_from_env(),

@@ -24,6 +24,13 @@ impl Default for PiRunConfig {
 }
 
 impl PiRunConfig {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        if let Some(effort) = options.reasoning_effort {
+            validate_pi_effort(effort, "--reasoning-effort")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn load_from_env(options: &AgentRunOptions) -> io::Result<Self> {
         let executable = env::var_os("WAAP_PI_BIN").unwrap_or_else(|| OsString::from("pi"));
         if executable.is_empty() {
@@ -73,10 +80,7 @@ fn read_optional_pi_effort_env() -> io::Result<Option<ReasoningEffort>> {
     validate_pi_effort(effort, "WAAP_PI_REASONING_EFFORT").map(Some)
 }
 
-pub(in crate::agent) fn validate_pi_effort(
-    effort: ReasoningEffort,
-    source: &str,
-) -> io::Result<ReasoningEffort> {
+fn validate_pi_effort(effort: ReasoningEffort, source: &str) -> io::Result<ReasoningEffort> {
     if matches!(effort, ReasoningEffort::None | ReasoningEffort::Ultra) {
         return Err(build_invalid_input_error(format!(
             "{source} does not support {} for Pi; accepted values: {}",

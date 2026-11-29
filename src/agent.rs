@@ -349,31 +349,36 @@ pub(crate) struct AgentRunOptions {
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
 }
 
+impl AgentRunOptions {
+    fn reject_overrides(&self) -> io::Result<()> {
+        if self.model.is_some() || self.reasoning_effort.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--model and --reasoning-effort are only supported with --system codex or pi",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl AgentSystem {
     fn validate_options(&self, options: &AgentRunOptions) -> io::Result<()> {
-        let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
         if options
             .model
             .as_deref()
             .is_some_and(|model| model.trim().is_empty())
         {
-            return Err(invalid("model must not be empty"));
-        }
-        if !matches!(self, Self::Codex | Self::Pi) && *options != AgentRunOptions::default() {
-            return Err(invalid(
-                "--model and --reasoning-effort are only supported with --system codex or pi",
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "model must not be empty",
             ));
         }
-        if let Some(effort) = options.reasoning_effort {
-            match self {
-                Self::Codex => codex::validate_codex_effort(effort)?,
-                Self::Pi => {
-                    pi::validate_pi_effort(effort, "--reasoning-effort")?;
-                }
-                _ => (),
-            }
+        match self {
+            Self::Claude => claude::ClaudeBackend::validate_options(options),
+            Self::Codex => codex::CodexBackend::validate_options(options),
+            Self::Opencode => opencode::OpencodeBackend::validate_options(options),
+            Self::Pi => pi::PiBackend::validate_options(options),
         }
-        Ok(())
     }
 
     fn backend(&self, options: Option<&AgentRunOptions>) -> io::Result<backend::Backend> {
