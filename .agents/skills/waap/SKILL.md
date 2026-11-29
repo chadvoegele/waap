@@ -170,7 +170,7 @@ Send a prompt from a file:
 waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
-`--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID. Pi handles session lookup and may create a session if the ID is missing from its store.
+`--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID.
 
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
