@@ -104,7 +104,7 @@ pub(crate) fn prompt_agent(
         Route::Start {
             mut backend,
             session_id,
-        } => own_turn(
+        } => run_turn(
             root,
             control,
             output,
@@ -126,7 +126,7 @@ fn print_run_agent_report(output_format: &OutputFormat, header: &str, report: &A
     }
 }
 
-fn own_turn(
+fn run_turn(
     waap_root: &Path,
     control_root: io::Result<ControlRoot>,
     output_format: &OutputFormat,
@@ -345,7 +345,7 @@ mod tests {
         let Route::Start { session_id, .. } = route else {
             unreachable!()
         };
-        super::own_turn(
+        super::run_turn(
             root,
             control,
             output,
