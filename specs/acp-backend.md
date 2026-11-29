@@ -1,60 +1,48 @@
 +++
 status = "draft"
 created = 2026-11-28
-last_update = 2026-11-28
+last_update = 2026-11-29
 +++
 
-# ACP server backends
+# ACP backend
 
 ## Purpose
 
-Run local Agent Client Protocol (ACP) servers as named WAAP backends. The first cut lets a user register an agent, send its first prompt, and see streamed output from either `pid-acp` or Antigravity's `agy acp` through the same adapter.
+Run local Agent Client Protocol (ACP) servers through WAAP's `acp` backend. The first cut lets a user register an agent, send its first prompt, and stream output from either `pid-acp` or Antigravity's `agy acp`.
 
 ## Context
 
-This draft builds on [agent prompt delivery](agent-turns.md). ACP backends initially support only the first-turn path; built-in backend behavior is unchanged.
+This draft builds on [agent prompt delivery](agent-turns.md). The `acp` backend initially supports only the first-turn path; existing backends are unchanged.
 
 ## Goals
 
-- Select a named ACP backend from a user configuration file.
-- Launch the configured command, create a fresh session over stdio, and stream one prompt turn.
+- Select `acp` and set its launch command through `WAAP_ACP_COMMAND`.
+- Launch the command, create a fresh session over stdio, and stream one prompt turn.
 
 ## Non-goals
 
+- Configuration files and custom backend names.
 - Session load or resume, follow-up prompts, live steering, queueing, or ACP cancellation.
-- Remote transports, pooled servers, or WAAP-managed authentication, model selection, or MCP configuration for ACP backends.
+- Remote transports, pooled servers, or WAAP-managed authentication, model selection, or MCP configuration for ACP.
 - Interactive permissions or WAAP-provided filesystem and terminal capabilities.
 
 ## Specification
 
-### Configuration and selection
+### Backend selection and launch command
 
-WAAP must read user configuration from `$XDG_CONFIG_HOME/waap/config.toml`, falling back to `~/.config/waap/config.toml` when `XDG_CONFIG_HOME` is unset or empty. A missing file is equivalent to an empty backend list. Existing built-in names and the default of `pi` remain available without configuration.
+`waap agent new --system acp` must store `acp` as the agent's `system`. Registration does not require a launch command, start a server, or assign a session ID. The default backend remains `pi`.
 
-```toml
-[[backends]]
-name = "pid-acp"
-type = "acp"
-command = "pid-acp"
+For the first `agent prompt`, the `acp` backend must read `WAAP_ACP_COMMAND` from the invoking process's environment. Example values are `pid-acp` and `agy acp`. There is no default command. If the variable is unset, blank, or malformed, WAAP must report how to correct `WAAP_ACP_COMMAND` before claiming the turn. Other backends do not use this variable.
 
-[[backends]]
-name = "agy"
-type = "acp"
-command = "agy acp"
-```
-
-Each ACP entry must have a unique nonempty name that does not collide with a built-in name, `type = "acp"`, and a nonblank `command` string. WAAP must split the command using shell-style quoting and escaping, then execute the program and arguments directly without shell expansion. Users who need environment setup can configure a trusted wrapper executable. The server inherits WAAP's environment and runs with the user's privileges; WAAP must not load executable backend configuration from the application checkout.
-
-`waap agent new --system pid-acp` must validate and store the backend name as `system`, without starting the server or assigning a session ID. On the first `agent prompt`, WAAP must resolve that name from the current configuration. An unknown backend or invalid configuration must produce an actionable error before claiming a turn. Removing or renaming an entry must not make existing records unreadable, and prompting such a record must not silently fall back to a different backend.
+WAAP must split the command using shell-style quoting and escaping, then execute the program and arguments directly without a shell or shell expansion. A trusted wrapper executable can perform any needed environment setup. The server inherits WAAP's environment and runs with the user's privileges.
 
 ### First turn
 
 ```text
-User config → Backend registry ← Agent record
-                    ↓                ↑ session ID / outcome
-Prompt CLI ───→ Turn owner ───→ ACP client ⇄ Child server
-                    ↓                 stdio
-              Streamed output
+Prompt CLI + Agent record → Turn owner → ACP client ⇄ Child server
+                               ↓              ↑           stdio
+                  Session ID, outcome,   WAAP_ACP_COMMAND
+                   and streamed output
 ```
 
 1. Accept `--delivery=start` and the start path of `asap` for a `ready` ACP agent. Claim the turn under the shared state lock, then launch one child in the [execution checkout root](spec.md#execution-directory). The child belongs to this invocation only.
@@ -66,7 +54,7 @@ Explicit steering, `asap` on an active ACP turn, and prompts against ACP records
 
 ## Verification
 
-- Test config discovery, absent config and built-in defaults, duplicate or reserved names, removed entries, malformed commands, and quoted arguments. Invalid configuration and registration must not spawn a server.
+- Verify that registration stores `acp` without a session ID or child process, even with `WAAP_ACP_COMMAND` unset. Test that unset, blank, and malformed values fail before a turn is claimed or a child is spawned. Check quoted arguments and literal shell metacharacters, and verify that existing backends and the `pi` default are unchanged.
 - Use a fake stdio server to assert message order, execution directory, exact prompt text, session ID persistence before submission, and assistant text streamed before the final response. Exercise cancellation, permission requests, protocol errors, early EOF, and child cleanup.
 - Verify steering, follow-ups, and stopping an active ACP turn fail without changing state or starting another server.
-- With each server installed and configured independently, register a fresh agent and send one text prompt using `pid-acp` and `agy acp`. Confirm the answer streams and the record reaches `completed` with the server-issued session ID. Use a prompt that needs no tools or permissions.
+- Register a fresh `acp` agent for each server. Prompt one with `WAAP_ACP_COMMAND=pid-acp` and the other with `WAAP_ACP_COMMAND='agy acp'`. Confirm that each answer streams and each record reaches `completed` with the server-issued session ID. Use a prompt that needs no tools or permissions.
