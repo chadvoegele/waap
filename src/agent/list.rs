@@ -203,6 +203,7 @@ status = \"pending\"
                     status: "ready".to_string(),
                     session_id: None,
                     system: None,
+                    options: Default::default(),
                 },
                 file_size: 123,
             },
@@ -215,6 +216,7 @@ status = \"pending\"
                     status: "completed".to_string(),
                     session_id: Some("ses_123".to_string()),
                     system: None,
+                    options: Default::default(),
                 },
                 file_size: 456,
             },
@@ -282,6 +284,7 @@ status = \"pending\"
                 status: status.to_string(),
                 session_id: None,
                 system: None,
+                options: Default::default(),
             },
             file_size: 0,
         }

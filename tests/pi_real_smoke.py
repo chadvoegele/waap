@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import tomllib
 
 
 @dataclass
@@ -25,6 +26,9 @@ class ProviderState:
         self.ready.clear()
         self.release.clear()
         self.requests.clear()
+
+
+SENTINEL = "waap-smoke-pi-history-marker"
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -63,6 +67,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 self.send_chunk({"content": "waiting for stop"})
                 self.state.ready.set()
                 self.state.release.wait(15)
+                self.send_chunk({}, "stop")
+            elif self.state.mode == "resume":
+                user_messages = [message["content"] for message in request["messages"]
+                                 if message["role"] == "user"]
+                recalled = SENTINEL if SENTINEL in json.dumps(user_messages) else "missing history"
+                self.send_chunk({"content": recalled})
                 self.send_chunk({}, "stop")
             elif len(self.state.requests) == 1:
                 self.state.ready.set()
@@ -143,29 +153,39 @@ def verify_run(repo, env, agent, provider):
     if (config / "extensions/shutdown.ts").exists():
         assert (config / "shutdown-ran").read_text() == "yes"
     status = "completed" if provider.mode == "complete" else "aborted"
-    record = (repo / ".state/agents" / agent / "agent.md").read_text()
-    assert f'status = "{status}"' in record, record
-    assert 'system = "pi"' in record and "session_id =" in record
+    record = read_agent(repo, agent)
+    assert record["status"] == status and record["system"] == "pi", record
     assert not list(Path(env["XDG_RUNTIME_DIR"]).rglob("*.sock"))
     assert list((config / "sessions").rglob("*.jsonl")), "Pi did not persist the real session"
     if provider.mode == "complete":
-        assert "real Pi tool execution" in run(["git", "show", f"{agent}:smoke.txt"], cwd=repo, env=env)
+        assert "real Pi tool execution" in run(["git", "show", "HEAD:smoke.txt"], cwd=repo, env=env)
         assert any("Include snow 雪 in your review" in json.dumps(request, ensure_ascii=False)
                    for request in provider.requests[1:]), provider.requests
     logging.info("real Pi %s: %s, session persisted, socket cleaned", provider.mode, status)
+    return record["session_id"]
+
+
+def read_agent(repo, agent):
+    _, metadata, body = (repo / ".state/agents" / agent / "agent.md").read_text().split("+++", 2)
+    assert not body.strip()
+    return tomllib.loads(metadata)
 
 
 def run_smoke_case(base, repo, env, provider):
     (Path(env["PI_CODING_AGENT_DIR"]) / "shutdown-ran").unlink(missing_ok=True)
-    agent = json.loads(run(base + ["--output-format", "json", "agent", "new", "--name", provider.mode],
-                           cwd=repo, env=env, text="Complete the local smoke fixture."))["agent_id"]
-    owner = subprocess.Popen(base + ["agent", "run", "--agent-id", agent, "--model", "local-smoke/fixture"],
-                             cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True)
+    agent = json.loads(run(base + ["--output-format", "json", "agent", "new", "--name", provider.mode,
+                                   "--model", "local-smoke/fixture"], cwd=repo, env=env))["agent_id"]
+    prompt = base + ["agent", "prompt", "--delivery=start", "--agent-id", agent]
+    try_resume = provider.mode == "complete"
+    task = f"Complete the local smoke fixture. Remember {SENTINEL}."
+    owner = subprocess.Popen(prompt + ["--text", task], cwd=repo, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
     try:
         assert provider.ready.wait(15), "real Pi did not contact the local provider"
         if provider.mode == "complete":
-            run(base + ["agent", "steer", "--agent-id", agent, "--prompt", "Include snow 雪 in your review"],
+            run(base + ["agent", "prompt", "--delivery=steer", "--agent-id", agent,
+                        "--text", "Include snow 雪 in your review"],
                 cwd=repo, env=env)
             provider.release.set()
         else:
@@ -173,10 +193,17 @@ def run_smoke_case(base, repo, env, provider):
         out, err = owner.communicate(timeout=15)
         assert owner.returncode == 0, (out, err)
         assert "shutdown-notification" not in out + err, (out, err)
-        verify_run(repo, env, agent, provider)
+        session_id = verify_run(repo, env, agent, provider)
     finally:
         provider.release.set()
         stop_owner(owner)
+
+    if try_resume:
+        provider.reset("resume")
+        assert SENTINEL in run(prompt + ["--text", "Recall the earlier marker."], cwd=repo, env=env)
+        record = read_agent(repo, agent)
+        assert record["status"] == "completed" and record["session_id"] == session_id
+        logging.info("real Pi follow-up: recalled the marker from the first turn")
 
 
 def main():

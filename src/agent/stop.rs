@@ -6,7 +6,7 @@ use serde_json::json;
 use super::backend::{AbortContext, AbortOutcome, Backend};
 use crate::agent::get::load_agent_report;
 use crate::agent::{
-    agent_report_json, print_agent_report_human, read_agent_record, transition_agent_status,
+    agent_report_json, load_agent_metadata, print_agent_report_human, transition_agent_status,
     write_agent_record, AgentReport, AgentStatus,
 };
 use crate::cli::OutputFormat;
@@ -203,9 +203,9 @@ fn stop_agent_with_backend(
 }
 
 fn mark_agent_aborted(waap_root: &Path, agent_id: &str) -> io::Result<AgentReport> {
-    let (mut metadata, body) = read_agent_record(waap_root, agent_id)?;
+    let mut metadata = load_agent_metadata(waap_root, agent_id)?;
     transition_agent_status(&mut metadata, AgentStatus::Aborted)?;
-    write_agent_record(waap_root, agent_id, &metadata, &body)?;
+    write_agent_record(waap_root, agent_id, &metadata)?;
 
     load_agent_report(waap_root, agent_id)
 }
@@ -602,18 +602,18 @@ mod tests {
         contender.try_lock().unwrap();
         contender.unlock().unwrap();
 
-        let error = crate::agent::run::run_agent(
+        let error = crate::agent::prompt::prompt_agent(
             dir.path(),
             dir.path(),
-            Err(io::Error::other("backend must not start")),
+            Err(io::Error::other("control root unavailable")),
             &crate::cli::OutputFormat::Json,
             "aa-test",
-            &crate::agent::AgentSystem::Codex,
-            &crate::agent::AgentRunOptions::default(),
+            crate::cli::Delivery::Start,
+            "not submitted",
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("aborted"), "{error}");
+        assert!(error.to_string().contains("no saved session"), "{error}");
     }
 
     #[test]
@@ -767,6 +767,7 @@ mod tests {
                 status: "aborted".to_string(),
                 session_id: Some("ses_123".to_string()),
                 system: None,
+                options: Default::default(),
             },
             file_size: 456,
         }];
@@ -791,6 +792,9 @@ mod tests {
                             "creation_date": "2026-06-18T15:00:34Z",
                             "status": "aborted",
                             "session_id": "ses_123",
+                            "system": null,
+                            "model": null,
+                            "reasoning_effort": null,
                         },
                         "file_size": 456,
                     }

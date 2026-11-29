@@ -37,6 +37,12 @@ pub(super) struct CodexBackend {
 }
 
 impl CodexBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        options
+            .reasoning_effort
+            .map_or(Ok(()), validate_codex_effort)
+    }
+
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         use super::control::{client::ControlClient, SocketPath};
         let root = context
@@ -78,7 +84,10 @@ impl CodexBackend {
         let thread_id = match startup {
             Ok(thread_id) => thread_id,
             Err(error) => {
-                return super::run::collapse_errors(Err(error), server.process.terminate().await)
+                return super::process::collapse_errors(
+                    Err(error),
+                    server.process.terminate().await,
+                )
             }
         };
         Ok(AgentSessionRun::new(
@@ -189,8 +198,8 @@ fn get_codex_reasoning_effort_from_env() -> io::Result<Option<ReasoningEffort>> 
     }
 }
 
-fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig> {
-    if options.reasoning_effort == Some(ReasoningEffort::Off) {
+fn validate_codex_effort(effort: ReasoningEffort) -> io::Result<()> {
+    if effort == ReasoningEffort::Off {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -199,6 +208,11 @@ fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig>
             ),
         ));
     }
+    Ok(())
+}
+
+fn get_codex_run_config(options: &AgentRunOptions) -> io::Result<CodexRunConfig> {
+    CodexBackend::validate_options(options)?;
     let model = options.model.clone().or_else(|| {
         env::var("CODEX_MODEL")
             .ok()

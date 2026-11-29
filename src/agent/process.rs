@@ -86,6 +86,21 @@ impl AgentProcess {
     }
 }
 
+pub(super) fn collapse_errors<T>(
+    run_result: io::Result<T>,
+    cleanup_result: io::Result<()>,
+) -> io::Result<T> {
+    match (run_result, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(run_error), Ok(())) => Err(run_error),
+        (Err(run_error), Err(cleanup_error)) => Err(io::Error::new(
+            run_error.kind(),
+            format!("{run_error}; cleanup also failed: {cleanup_error}"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +148,51 @@ mod tests {
         assert!(process.take_stdin().is_err());
         assert!(process.take_stdout().is_err());
         process.terminate().await.unwrap();
+    }
+
+    #[test]
+    fn collapse_errors_returns_cleanup_error_after_successful_run() {
+        let error =
+            collapse_errors(Ok(17), Err(std::io::Error::other("cleanup failed"))).unwrap_err();
+
+        assert_eq!(error.to_string(), "cleanup failed");
+    }
+
+    #[test]
+    fn collapse_errors_returns_run_value_when_both_succeed() {
+        assert_eq!(collapse_errors(Ok(17), Ok(())).unwrap(), 17);
+    }
+
+    #[test]
+    fn collapse_errors_returns_run_error_when_cleanup_succeeds() {
+        let error = collapse_errors::<()>(
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "run failed",
+            )),
+            Ok(()),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_eq!(error.to_string(), "run failed");
+    }
+
+    #[test]
+    fn collapse_errors_preserves_run_error_and_cleanup_diagnostics() {
+        let error = collapse_errors(
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "run failed",
+            )),
+            Err(std::io::Error::other("cleanup failed")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(error.to_string().starts_with("run failed;"));
+        assert!(error
+            .to_string()
+            .contains("cleanup also failed: cleanup failed"));
     }
 }

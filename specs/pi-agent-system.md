@@ -1,7 +1,7 @@
 +++
 status = "draft"
 created = 2026-10-20
-last_update = 2026-11-27
+last_update = 2026-11-28
 +++
 
 # Pi agent system
@@ -12,7 +12,7 @@ The [execution directory specification](spec.md#execution-directory) supersedes 
 
 Run Pi Coding Agent directly from WAAP, with durable session tracking and native
 steering and stop through the shared control server. Pi is the default for
-`agent run`; explicit `opencode`, `claude`, and `codex` remain available.
+`agent new`; explicit `opencode`, `claude`, and `codex` remain available.
 
 ## Context
 
@@ -25,6 +25,7 @@ authoritative. Pi adds a backend and driver to those components.
 ## Goals
 
 - Obtain and persist an authentic Pi session ID before submitting task work.
+- Pass the saved session ID back to Pi for later turns.
 - Preserve Pi model, reasoning, auth, resource discovery, and session behavior.
 - Forward assistant text and wait for session-level settlement.
 - Steer and stop live Pi through correlated native acknowledgements.
@@ -33,7 +34,7 @@ authoritative. Pi adds a backend and driver to those components.
 ## Non-goals
 
 - Exposing every Pi RPC command or adding a second control server.
-- Attaching to, resuming, or steering a completed WAAP run.
+- Attaching to or steering a turn that has already settled.
 - Changing Codex, Claude, or OpenCode native protocols.
 - Defining a new sandbox, remote Pi service, or model-provider client.
 - Supervising arbitrary processes detached by third-party Pi extensions.
@@ -44,22 +45,21 @@ authoritative. Pi adds a backend and driver to those components.
 
 ```mermaid
 flowchart LR
-  CLI[steer / stop CLI] --> Control[Shared control server]
+  CLI[Prompt / stop CLI] --> Control[Shared control server]
+  CLI --> Driver[Pi owner driver]
   Control --> Dispatch[Bounded command dispatcher]
-  Dispatch --> Driver[Pi owner driver]
+  Dispatch --> Driver
   Driver --> RPC[Pi native RPC process]
   RPC --> Driver
   Driver --> Control
-  Driver --> Cleanup[Socket, pipe, child and worktree cleanup]
+  Driver --> Cleanup[Socket, pipe and child cleanup]
   Cleanup --> Lifecycle[Outcome and terminal persistence]
 ```
 
-The seven components have the same handoffs as the other shared backends.
 `pi.rs` owns startup and the Pi child, `pi/config.rs` handles invocation,
 `pi/rpc.rs` handles JSONL and UI/text events, and `pi/session.rs` owns native
-command correlation and run state. These components run on the existing
-current-thread Tokio runtime. No blocking reader thread, polling loop, signal
-matcher, replacement runner trait, or separate control endpoint is required.
+command correlation and run state. They use the shared current-thread Tokio
+runtime.
 
 ### Configuration and invocation
 
@@ -69,27 +69,31 @@ A running record without a persisted system must fail stop with an invalid
 metadata error and no state change. Ready cancellation remains local and does
 not require a backend or socket.
 
-Pi and Codex accept `--model` and `--reasoning-effort`; Claude and OpenCode
-reject these options before state changes. Pi accepts `off`, `minimal`, `low`,
+Pi and Codex accept `agent new --model` and `--reasoning-effort`; Claude and
+OpenCode reject these options. Pi accepts `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, and `max`, forwards the value unchanged to
 `--thinking`, and rejects `none` and `ultra`.
 
 | Setting | Pi fallback | Precedence |
 | --- | --- | --- |
 | Executable | `WAAP_PI_BIN`, then `pi` | Environment |
-| Model | `WAAP_PI_MODEL`, then Pi's configured default | CLI first |
-| Reasoning | `WAAP_PI_REASONING_EFFORT`, then Pi's configured default | CLI first |
+| Model | `WAAP_PI_MODEL`, then Pi's configured default | Model set with `agent new` first |
+| Reasoning | `WAAP_PI_REASONING_EFFORT`, then Pi's configured default | Effort set with `agent new` first |
 
 Invalid or empty run configuration must fail before entering `running`. Stop
 constructs a configuration-free backend, so invalid run environment cannot
 prevent stopping an existing Pi run.
 
-Spawn one child in the agent worktree:
+Start Pi at the root of the launch checkout (including linked worktrees).
+For a fresh session, start it without a session selector:
 
 ```text
 pi --mode rpc --approve --name "waap <agent-id>" \
   [--model <model>] [--thinking <level>]
 ```
+
+When the agent has a saved ID, replace `--name` with `--session-id <id>`.
+Pi handles lookup and creation; WAAP does not inspect the history.
 
 Stdin and stdout are private protocol pipes; stderr is inherited. Session
 persistence stays enabled. `--approve` trusts project-local Pi resources for
@@ -103,17 +107,17 @@ records, or protocol diagnostics.
 
 ### Startup and task outcome
 
-The shared owner must validate readiness/configuration, persist `running` with
-the selected system, create the isolated worktree, and start Pi. Startup sends
-`get_state` with a unique string ID and requires a matching successful response
-with nonempty `data.sessionId`. The owner persists that ID and binds the shared
-control socket before submitting the existing common WAAP task prompt.
+[Agent turns](agent-turns.md) defines the CLI and ownership contract. Once the
+shared owner claims `running`, fresh Pi startup sends `get_state` with a unique
+string ID and saves the nonempty `data.sessionId` from its matching successful
+response. The owner binds the shared control socket before submitting the
+prompt text.
 
 The driver checks already queued stop intent and ready SIGINT/SIGTERM before
 the first prompt write. Such cancellation suppresses task submission and uses
 the same native clear/abort path as a live stop. Startup failure, session
-persistence failure, or endpoint binding failure must clean the owned child and
-worktree without sending a task prompt.
+persistence failure, or endpoint binding failure must clean up the owned child
+without sending a prompt.
 
 Prompt responses must have a known disposition. `started` or `queued` means
 accepted and requires subsequent settlement. `handled` means an extension
@@ -141,9 +145,9 @@ live Pi run.
 
 ### Steering
 
-`agent steer --agent-id <id> --prompt <text>` uses the existing version-1 control
-socket and bounded dispatcher. The driver sends exactly one native
-`{id,type:"steer",message:<text>}` command. Submitted text must survive JSON
+`agent prompt --agent-id <id> --delivery=steer --text <text>` uses the existing
+version-1 control socket and bounded dispatcher. The driver sends exactly one
+native `{id,type:"steer",message:<text>}` command. Submitted text must survive JSON
 transport unchanged. Pi may expand templates/skills or transform/consume input
 through extensions; WAAP does not emulate steering with another prompt/session.
 
@@ -175,7 +179,7 @@ stopping, and completes this bounded sequence:
 3. Send `abort` and await its correlated successful acknowledgement. Pi's abort
    waits for idle; `agent_settled` may precede this response.
 4. Acknowledge the control request, close Pi stdin, wait for child exit, and
-   finish shared socket/worktree cleanup and terminal persistence.
+   finish shared socket cleanup and terminal persistence.
 
 SIGINT/SIGTERM use that same sequence. Native rejection must not be labeled a
 successful abort. Settlement or EOF after local stop intent is insufficient
@@ -236,9 +240,9 @@ Target Pi Coding Agent 0.82.1 or newer with the documented RPC preflight,
 `agent_settled`, and UI contracts. The installed 1.0.0 implementation is the
 reference exercised during this refresh; the historical minimum needs separate
 verification before relying on it. Unknown protocol values fail explicitly.
-Pi auth and session files remain managed by Pi. No stored-state migration is
-required. Changing the CLI default requires an installed/authenticated Pi unless
-a different system is explicitly selected.
+Pi auth and session files remain managed by Pi. Follow-ups require a Pi
+version that supports `--session-id`. No stored-state migration is required.
+Pi is the default backend; select another backend with `agent new --system` if needed.
 
 ## Verification
 
@@ -252,12 +256,13 @@ Process integration must verify default Pi selection, session persistence before
 prompt, text forwarding, native steering/clear/abort through the shared socket,
 reordered CLI arguments, ready cancellation, terminal persistence by the owner,
 stop failure/uncertainty, child reaping, descendant-held stdout, handled input,
-and socket/worktree cleanup. Existing Codex, Claude, and OpenCode tests must pass.
+and socket cleanup. Existing Codex, Claude, and OpenCode tests must pass.
 
 The opt-in `tests/pi_real_smoke.py` runs the real installed Pi against a local
 SSE provider fixture, executes a tool that writes and commits a file, verifies
-steering reaches a later provider request, and stops a streaming run. It uses
-an isolated Pi directory and no external credentials. Pass
+steering reaches a later provider request, stops a streaming run, and verifies
+a follow-up sees the initial prompt in Pi's history. It uses an isolated Pi
+directory and no external credentials. Pass
 `--shutdown-notification` to exercise completion and stop with a real extension
 emitting a shutdown notification larger than pipe capacity. An authenticated
 external provider smoke remains a separate deployment check.

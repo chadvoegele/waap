@@ -29,6 +29,10 @@ pub(super) struct PiBackend {
 }
 
 impl PiBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        PiRunConfig::validate_options(options)
+    }
+
     pub(super) fn load_from_env(options: &AgentRunOptions) -> io::Result<Self> {
         Ok(Self {
             config: PiRunConfig::load_from_env(options)?,
@@ -52,11 +56,17 @@ impl PiBackend {
     pub(super) async fn start(
         &mut self,
         context: StartContext<'_>,
+        session_id: Option<&str>,
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sigint = signal(SignalKind::interrupt())?;
-        let mut command = build_pi_command(&self.config, context.agent_id, context.repository_root);
+        let mut command = build_pi_command(
+            &self.config,
+            context.agent_id,
+            context.repository_root,
+            session_id,
+        );
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -68,8 +78,14 @@ impl PiBackend {
                 process.take_stdin()?,
                 tokio::io::stdout(),
             );
-            let deadline = Instant::now() + COMMAND_TIMEOUT;
-            let session_id = client.fetch_session_id(deadline).await?;
+            let session_id = match session_id {
+                Some(id) => id.to_owned(),
+                None => {
+                    client
+                        .fetch_session_id(Instant::now() + COMMAND_TIMEOUT)
+                        .await?
+                }
+            };
             Ok::<_, io::Error>((client, session_id))
         };
         let started = tokio::select! {
@@ -80,7 +96,7 @@ impl PiBackend {
         let (client, session_id) = match started {
             Ok(started) => started,
             Err(error) => {
-                return super::run::collapse_errors(Err(error), process.terminate().await)
+                return super::process::collapse_errors(Err(error), process.terminate().await)
             }
         };
         Ok(AgentSessionRun::new(

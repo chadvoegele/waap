@@ -92,17 +92,38 @@ fn init_and_mutations_work_outside_any_state_checkout() {
     project.check();
 
     let name = "a\n+++\nb";
-    for (kind, id_option, id, status) in [
-        ("ticket", "--ticket-id", "tt-a-b", "completed"),
-        ("agent", "--agent-id", "aa-a-b", "aborted"),
-    ] {
-        project.json("# Body\n", &[kind, "new", "--name", name]);
-        project.json("", &[kind, "update", id_option, id, "--set-status", status]);
-        let report = project.json("", &[kind, "get", id_option, id]);
-        assert_eq!(report["metadata"]["name"], name);
-        assert_eq!(report["metadata"]["status"], status);
-        assert!(report["content"].as_str().unwrap().ends_with("# Body\n"));
-    }
+    project.json("# Body\n", &["ticket", "new", "--name", name]);
+    project.json(
+        "",
+        &[
+            "ticket",
+            "update",
+            "--ticket-id",
+            "tt-a-b",
+            "--set-status",
+            "completed",
+        ],
+    );
+    let ticket = project.json("", &["ticket", "get", "--ticket-id", "tt-a-b"]);
+    assert_eq!(ticket["metadata"]["name"], name);
+    assert_eq!(ticket["metadata"]["status"], "completed");
+    assert!(ticket["content"].as_str().unwrap().ends_with("# Body\n"));
+
+    project.json("", &["agent", "new", "--name", name]);
+    project.json("", &["agent", "stop", "--agent-id", "aa-a-b"]);
+    let agent = project.json("", &["agent", "get", "--agent-id", "aa-a-b"]);
+    assert_eq!(agent["metadata"]["name"], name);
+    assert_eq!(agent["metadata"]["status"], "aborted");
+    assert_eq!(agent["metadata"]["system"], "pi");
+    assert_eq!(agent["content"], "");
+    assert!(agent["metadata"]["session_id"].is_null());
+    let record = state.join("agents/aa-a-b/agent.md");
+    let stopped = fs::read(&record).unwrap();
+    let resume = project.run("Follow-up", &["agent", "prompt", "--agent-id", "aa-a-b"]);
+    assert!(!resume.status.success(), "{resume:?}");
+    assert!(String::from_utf8_lossy(&resume.stderr).contains("no saved session to resume"));
+    assert_eq!(fs::read(record).unwrap(), stopped);
+
     project.json("", &["init"]);
     assert!(state.join("tickets/tt-a-b/ticket.md").exists());
     assert!(state.join("agents/aa-a-b/agent.md").exists());
@@ -140,10 +161,7 @@ fn user_checkout_preserves_index_refs_and_git_config_while_index_is_locked() {
             "in-progress",
         ],
     );
-    project.json(
-        "# Purpose\n",
-        &["agent", "new", "--name", "Custom Agent_123"],
-    );
+    project.json("", &["agent", "new", "--name", "Custom Agent_123"]);
     let report = project.json("", &["agent", "stop", "--agent-id", "aa-custom-agent123"]);
     assert_eq!(report["stopped_agents"][0]["metadata"]["status"], "aborted");
     assert_eq!(
@@ -151,7 +169,6 @@ fn user_checkout_preserves_index_refs_and_git_config_while_index_is_locked() {
         serde_json::json!([])
     );
     project.check();
-
     assert!(state.join("tickets/tt-my-task/ticket.md").is_file());
     assert_eq!(fs::read(&lock).unwrap(), b"user lock");
     assert_eq!(fs::read(git_dir.join("index")).unwrap(), index);
@@ -166,30 +183,81 @@ fn user_checkout_preserves_index_refs_and_git_config_while_index_is_locked() {
 }
 
 #[test]
-fn agent_update_rejects_invalid_transitions_without_changing_record() {
+fn invalid_agent_new_options_do_not_create_records() {
     let project = Project::initialized();
-    let report = project.json("# Purpose\n", &["agent", "new"]);
+    for (system, flag, diagnostic) in [
+        (
+            "claude",
+            "--model=example",
+            "only supported with --system codex or pi",
+        ),
+        (
+            "opencode",
+            "--reasoning-effort=high",
+            "only supported with --system codex or pi",
+        ),
+        ("pi", "--model= ", "model must not be empty"),
+        (
+            "pi",
+            "--reasoning-effort=ultra",
+            "does not support ultra for Pi",
+        ),
+        (
+            "codex",
+            "--reasoning-effort=off",
+            "does not support off for Codex",
+        ),
+    ] {
+        let output = project.run("", &["agent", "new", "--system", system, flag]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(project.state.join("agents")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn invalid_prompt_input_and_options_leave_the_ready_record_unchanged() {
+    let project = Project::initialized();
+    project.json("", &["agent", "new", "--name", "No prompt"]);
+    let record = project.state.join("agents/aa-no-prompt/agent.md");
+    let before = fs::read(&record).unwrap();
+    for (input, extra, diagnostic) in [
+        ("", None, "non-whitespace"),
+        (" \t\r\n", None, "non-whitespace"),
+        ("valid stdin", Some("--text="), "non-whitespace"),
+        ("valid stdin", Some("--image=image.png"), "--image"),
+        ("valid stdin", Some("--delivery=queue"), "queue"),
+    ] {
+        let mut args = vec!["agent", "prompt", "--agent-id", "aa-no-prompt"];
+        args.extend(extra);
+        let output = project.run(input, &args);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(fs::read(&record).unwrap(), before);
+    }
+}
+
+#[test]
+fn agent_update_is_not_available() {
+    let project = Project::initialized();
+    let report = project.json("", &["agent", "new"]);
     let id = report["agent_id"].as_str().unwrap();
     let path = project.state.join("agents").join(id).join("agent.md");
-    let update = |status| {
-        project.run(
-            "",
-            &["agent", "update", "--agent-id", id, "--set-status", status],
-        )
-    };
     let ready = fs::read(&path).unwrap();
-    let rejected = update("completed");
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr)
-        .contains("invalid agent status transition: ready -> completed"));
+    let output = project.run("", &["agent", "update", "--agent-id", id]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand 'update'"));
     assert_eq!(fs::read(&path).unwrap(), ready);
-    assert!(update("running").status.success());
-    let running = fs::read(&path).unwrap();
-    let rejected = update("aborted");
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr)
-        .contains(&format!("waap agent stop --agent-id {id}")));
-    assert_eq!(fs::read(&path).unwrap(), running);
 }
 
 #[test]

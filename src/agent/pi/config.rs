@@ -24,6 +24,13 @@ impl Default for PiRunConfig {
 }
 
 impl PiRunConfig {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        if let Some(effort) = options.reasoning_effort {
+            validate_pi_effort(effort, "--reasoning-effort")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn load_from_env(options: &AgentRunOptions) -> io::Result<Self> {
         let executable = env::var_os("WAAP_PI_BIN").unwrap_or_else(|| OsString::from("pi"));
         if executable.is_empty() {
@@ -101,15 +108,19 @@ pub(super) fn build_pi_command(
     config: &PiRunConfig,
     agent_id: &str,
     repository_root: &Path,
+    session_id: Option<&str>,
 ) -> Command {
     let mut command = Command::new(&config.executable);
     command
         .arg("--mode")
         .arg("rpc")
         .arg("--approve")
-        .arg("--name")
-        .arg(format!("waap {agent_id}"))
         .current_dir(repository_root);
+    if let Some(id) = session_id {
+        command.arg("--session-id").arg(id);
+    } else {
+        command.arg("--name").arg(format!("waap {agent_id}"));
+    }
     if let Some(model) = &config.model {
         command.arg("--model").arg(model);
     }
@@ -163,7 +174,7 @@ mod tests {
             env::set_var("WAAP_PI_REASONING_EFFORT", effort.as_str());
             let config = PiRunConfig::load_from_env(&AgentRunOptions::default()).unwrap();
             assert_eq!(config.reasoning_effort, Some(effort));
-            let command = build_pi_command(&config, "aa-12345678", Path::new("/repo"));
+            let command = build_pi_command(&config, "aa-12345678", Path::new("/repo"), None);
             let args = command.as_std().get_args().collect::<Vec<_>>();
             assert_eq!(args[args.len() - 2], "--thinking");
             assert_eq!(args[args.len() - 1], effort.as_str());
@@ -228,7 +239,7 @@ mod tests {
             ..PiRunConfig::default()
         };
         let dir = Path::new("/repo/with space");
-        let command = build_pi_command(&config, "aa-12345678", dir);
+        let command = build_pi_command(&config, "aa-12345678", dir, None);
 
         assert_eq!(command.as_std().get_program(), "pi");
         assert_eq!(

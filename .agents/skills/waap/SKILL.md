@@ -21,23 +21,32 @@ $ cat cool_feature.md | waap ticket new --name "Cool Feature"
 
 This creates a ticket at `${waap_data}/tickets/<ticket-id>/ticket.md`. Ticket IDs start with `tt-` and use lowercase filesystem-safe slugs, e.g. `tt-cool-feature`.
 
-Next, create a waap agent to complete the work in the ticket. The agent's instructions are also described in markdown format, e.g. `agents.md`, and should indicate to work on the ticket.
+Next, create an agent and send it instructions that refer to the ticket. Put those instructions in a separate Markdown file, for example `task.md`.
 
 ```sh
-$ cat agents.md | waap agent new
-Agent ID: aa-1234abcd
+agent_id=$(waap --output-format json agent new --system pi | jq -er '.agent_id')
 ```
-This creates an agent at `${waap_data}/agents/<agent-id>/agent.md`. Agent IDs start with `aa-` followed by eight lowercase hex characters.
 
-Then run the agent with `waap agent run --agent-id aa-1234abcd`.
-
-Steer a running agent with `waap agent steer --agent-id aa-1234abcd --prompt "Focus on keyboard navigation"`.
-Steering supports Pi and Codex; Claude and OpenCode return an unsupported-backend error.
-
-Stop one agent, or omit `--agent-id` to stop all running agents in this repository:
+This creates `${waap_data}/agents/<agent-id>/agent.md`. IDs start with `aa-` followed by the `--name` slug or eight lowercase hex characters. Use the returned ID.
 
 ```sh
-waap agent stop --agent-id aa-1234abcd
+waap agent prompt --agent-id "$agent_id" < task.md
+```
+
+This starts the turn with prompt text from stdin. Alternatively, pass `--text`.
+
+Steer the active turn with `waap agent prompt --agent-id "$agent_id" --delivery=steer --text='Focus on keyboard navigation.'`.
+
+Omit `--delivery` to use the default, `asap`: start a turn if the agent can start one, or steer the active turn.
+
+```sh
+waap agent prompt --agent-id "$agent_id" --text='Check keyboard navigation.'
+```
+
+Stop the agent, or omit `--agent-id` to stop all running agents in this repository:
+
+```sh
+waap agent stop --agent-id "$agent_id"
 waap agent stop
 ```
 
@@ -105,7 +114,7 @@ It is helpful to ensure continuity across agents, to also instruct the agent to 
 
 ## Agent Parallelization
 
-`waap agent run` starts the agent at the root of the launch checkout. The [Developer role](./roles/developer/agent.md) creates and removes its own worktree.
+`waap agent prompt --delivery=start` starts a turn at the root of the launch checkout. The [Developer role](./roles/developer/agent.md) creates and removes its own worktree.
 
 ## Agent Frontmatter
 
@@ -115,12 +124,11 @@ Agent metadata is stored as TOML frontmatter at the top of the agent markdown fi
 +++
 creation_date = 2026-06-18T15:00:34Z
 status = "ready"
-session_id = "ses_9032dd..."
 system = "pi"
 +++
 ```
 
-The `system` property identifies which system was used to run the agent, and the `session_id` is the system's unique identifier for the agent run.
+`system` is the backend selected with `agent new`. WAAP saves `session_id` after the backend provides it. The optional `model` and `reasoning_effort` fields can be set with `agent new`.
 
 ## CLI Reference
 
@@ -149,34 +157,20 @@ waap ticket update --ticket-id tt-example-feature --set-status in-progress
 waap ticket update --ticket-id tt-example-feature --set-status completed
 ```
 
-Create an agent from an instruction prompt on stdin:
+Create an agent. Choose `pi` (the default), `codex`, `claude`, or `opencode`. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
 
 ```sh
-waap agent new < .agents/skills/waap/roles/planner/agent.md
-waap agent new < resolved-developer-agent.md
+agent_id=$(waap --output-format json agent new --system pi \
+  --model gpt-6.2-sol --reasoning-effort high | jq -er '.agent_id')
 ```
 
-Run an agent:
+Send a prompt from a file:
 
 ```sh
-waap agent run --agent-id aa-1234abcd
+waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
-Run an agent with a different system:
-
-```sh
-waap agent run --agent-id aa-1234abcd --system claude
-waap agent run --agent-id aa-1234abcd --system codex
-waap agent run --agent-id aa-1234abcd --system opencode
-waap agent run --agent-id aa-1234abcd --system pi
-```
-
-Set a model and reasoning effort for one run:
-
-```sh
-waap agent run --agent-id aa-1234abcd --system codex \
-  --model gpt-5.4 --reasoning-effort high
-```
+`--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID.
 
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
@@ -191,12 +185,6 @@ Codex also accepts `none` and `ultra`; Pi also accepts `off`.
 
 For OpenCode, set `OPENCODE_SERVER_URL`, `OPENCODE_SERVER_USERNAME`, `OPENCODE_SERVER_PASSWORD`, and `OPENCODE_SERVER_MODEL`. The model accepts `provider/model` or `provider/model/variant`; recognized variants are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 
-Update agent status:
-
-```sh
-waap agent update --agent-id aa-1234abcd --set-status completed
-```
-
 Prefer `--output-format json` when scripting and parse the `agent_id` or `ticket_id` fields from command output.
 
 ## waap Loop
@@ -205,8 +193,8 @@ To effectively use waap, follow this loop:
 
 1. Create tickets for work to be done. (`cat ticket.md | waap ticket new ...`)
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
-    1. Create agents to complete the work. (`cat agent.md | waap agent new ...`)
-    2. Run the agents. (`waap agent run ...`)
+    1. Create agents to complete the work. (`waap agent new ...`)
+    2. Send each agent its task. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
     3. Add new tickets as needed. (`cat new_ticket.md | waap ticket new ...`)
 
 ### Software Factory Loop
@@ -215,10 +203,10 @@ To build a software factory, follow this loop:
 
 1. Draft a `spec.md` including any diagrams, or associated files describing the program.
 1. Create a planner ticket to create tickets for implementing the program. (`cat ticket.md | waap ticket new ...`)
-1. Run the planner agent. (`waap agent run ...`)
+1. Create a planner and send it the planning instructions with `waap agent prompt --agent-id "$planner_id" --delivery=start`.
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
-    1. Create agents to complete the work. (`cat agent.md | waap agent new ...`)
-    1. Run the agents. (`waap agent run ...`)
+    1. Create developer agents. (`waap agent new ...`)
+    1. Send each developer its instructions. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
     1. Run end-to-end tests.
     1. Verify all aspects of the spec have been implemented.
     1. Add new tickets as needed to address spec drift, testing, or refactoring. (`cat new_ticket.md | waap ticket new ...`)

@@ -35,7 +35,7 @@ CLI -> resolve state path -> acquire StateLock -> read and validate records
 
 `waap init` creates missing `agents/` and `tickets/` directories and reports the resolved path. Existing records stay intact. `waap check` reports the state path and validates the records on disk regardless of Git status.
 
-State access uses a per-directory lock under the Git-ignored `.waap-runtime/` directory. waap must hold the lock across a read, validation, and atomic record update. The lock is released before waiting for an external agent. `waap agent run` persists `running` before launch, records the session ID before running the session, and persists the final status after the session and backend cleanup.
+State access uses a per-directory lock under the Git-ignored `.waap-runtime/` directory. waap must hold the lock across a read, validation, and atomic record update. The lock is released before waiting for an external agent. The [turn owner](agent-turns.md#agent-lifecycle) persists `running` before launch, saves the session ID if none is recorded, and persists the final status after backend cleanup.
 
 State commands must not manage Git branches, the index, commits, or remotes, and report no commit hash. See [Execution Directory](spec.md#execution-directory) for agent launch behavior.
 

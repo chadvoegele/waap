@@ -12,12 +12,17 @@ use super::backend::{
     AbortContext, AbortOutcome, AgentSessionRun, RunOutcome, Runner, StartContext,
 };
 use super::commands::Command;
+use super::AgentRunOptions;
 
 pub(super) struct ClaudeBackend {
     config: ClaudeRunConfig,
 }
 
 impl ClaudeBackend {
+    pub(super) fn validate_options(options: &AgentRunOptions) -> io::Result<()> {
+        options.reject_overrides()
+    }
+
     pub(super) fn from_env() -> Self {
         Self {
             config: claude_run_config_from_env(),
@@ -145,6 +150,7 @@ fn build_claude_run_command(
         args.push("--model".to_string());
         args.push(model.clone());
     }
+    args.push("--".to_string());
     args.push(prompt.to_string());
 
     ClaudeRunCommand {
@@ -347,7 +353,7 @@ mod tests {
             "aa-3881fda0",
             "11111111-2222-4333-8444-555555555555",
             PathBuf::from("/repo/with space").as_path(),
-            "Complete when instructions in /agents/aa-3881fda0/agent.md are satisfied",
+            "--literal prompt text",
         );
 
         assert_eq!(
@@ -366,8 +372,8 @@ mod tests {
                     "{\"sandbox\":{\"enabled\":false}}".to_string(),
                     "--model".to_string(),
                     "opus".to_string(),
-                    "Complete when instructions in /agents/aa-3881fda0/agent.md are satisfied"
-                        .to_string(),
+                    "--".to_string(),
+                    "--literal prompt text".to_string(),
                 ],
                 working_dir: PathBuf::from("/repo/with space"),
             }
