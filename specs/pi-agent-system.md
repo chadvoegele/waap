@@ -77,8 +77,8 @@ OpenCode reject these options. Pi accepts `off`, `minimal`, `low`,
 | Setting | Pi fallback | Precedence |
 | --- | --- | --- |
 | Executable | `WAAP_PI_BIN`, then `pi` | Environment |
-| Model | `WAAP_PI_MODEL`, then Pi's configured default | Registered model first |
-| Reasoning | `WAAP_PI_REASONING_EFFORT`, then Pi's configured default | Registered effort first |
+| Model | `WAAP_PI_MODEL`, then Pi's configured default | Model set with `agent new` first |
+| Reasoning | `WAAP_PI_REASONING_EFFORT`, then Pi's configured default | Effort set with `agent new` first |
 
 Invalid or empty run configuration must fail before entering `running`. Stop
 constructs a configuration-free backend, so invalid run environment cannot
@@ -242,7 +242,7 @@ reference exercised during this refresh; the historical minimum needs separate
 verification before relying on it. Unknown protocol values fail explicitly.
 Pi auth and session files remain managed by Pi. Follow-ups require a Pi
 version that supports `--session-id`. No stored-state migration is required.
-Pi is the default backend; select another backend at registration if needed.
+Pi is the default backend; select another backend with `agent new --system` if needed.
 
 ## Verification
 

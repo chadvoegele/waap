@@ -59,7 +59,7 @@ mod tests {
     use crate::check::check_waap;
 
     #[test]
-    fn create_agent_writes_only_registration_metadata() {
+    fn create_agent_writes_only_metadata() {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".waap")).unwrap();
 

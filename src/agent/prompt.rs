@@ -61,19 +61,18 @@ fn route_prompt(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> 
     transition_agent_status(&mut metadata, AgentStatus::Running)?;
     if status != AgentStatus::Ready && metadata.session_id.is_none() {
         return Err(invalid(format!(
-            "agent {id} has no saved session to resume; register a new agent for a fresh session"
+            "agent {id} has no saved session to resume; create a new agent for a fresh session"
         )));
     }
-    let system = metadata.system.as_ref().ok_or_else(|| {
-        invalid(format!(
-            "agent {id} has no registered system; register a new agent"
-        ))
-    })?;
+    let system = metadata
+        .system
+        .as_ref()
+        .ok_or_else(|| invalid(format!("agent {id} has no backend set; create a new agent")))?;
     if metadata.session_id.is_some() && !system.supports_resume() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "{} does not support session resume; register a new agent for a fresh session",
+                "{} does not support session resume; create a new agent for a fresh session",
                 system.as_str()
             ),
         ));

@@ -173,10 +173,10 @@ Frontmatter is validated strictly: unknown fields outside the documented agent a
 
 ### waap agent
 
-See [Agent prompt delivery](agent-turns.md) for registration, routing, and lifecycle.
+See [Agent prompt delivery](agent-turns.md) for agent creation, routing, and lifecycle.
 
 - new
-    - Registers an agent with optional `--name`, `--system` (default: Pi), `--model`, and `--reasoning-effort`.
+    - Creates an agent with optional `--name`, `--system` (default: Pi), `--model`, and `--reasoning-effort`.
     - Writes metadata and reports the agent ID without starting a session.
 - prompt
     - Starts a turn or steers the active turn.
@@ -206,7 +206,7 @@ Select a backend with `waap agent new --system`. WAAP records the backend and it
 
 ### Execution Directory
 
-The start path of `waap agent prompt` persists `running` in shared state before starting the registered backend. The backend starts at the root of the application checkout containing the invocation directory. The launcher does not create or remove Git worktrees; the [developer role instructions](../.agents/skills/waap/roles/developer/agent.md) manage isolation and integration.
+The start path of `waap agent prompt` persists `running` in shared state before starting the agent’s backend. The backend starts at the root of the application checkout containing the invocation directory. The launcher does not create or remove Git worktrees; the [developer role instructions](../.agents/skills/waap/roles/developer/agent.md) manage isolation and integration.
 
 ### Pi (default)
 

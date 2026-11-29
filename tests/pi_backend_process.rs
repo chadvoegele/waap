@@ -68,10 +68,10 @@ impl Project {
     }
 
     fn create_agent(&self, name: &str) -> String {
-        self.register_agent(name, None)
+        self.create_agent_with_system(name, None)
     }
 
-    fn register_agent(&self, name: &str, system: Option<&str>) -> String {
+    fn create_agent_with_system(&self, name: &str, system: Option<&str>) -> String {
         let mut args = vec!["--output-format", "json", "agent", "new", "--name", name];
         if let Some(system) = system {
             args.extend(["--system", system]);
@@ -189,7 +189,7 @@ fn assert_record(project: &Project, agent_id: &str, status: &str, system: &str, 
 }
 
 #[test]
-fn registration_does_not_wait_for_eof_or_start_a_backend() {
+fn agent_new_does_not_wait_for_eof_or_start_a_backend() {
     let project = Project::new();
     let record = project.get_agent_record_path("aa-no-input");
     let mut child = project
@@ -300,7 +300,7 @@ while IFS= read -r ignored; do :; done
 }
 
 #[test]
-fn pi_followup_passes_saved_id_and_registered_options() {
+fn pi_followup_passes_saved_id_and_model_options() {
     let project = Project::new();
     let id = "aa-resume";
     assert_success(&project.run_command(
@@ -309,7 +309,7 @@ fn pi_followup_passes_saved_id_and_registered_options() {
             "agent",
             "new",
             "--name=Resume",
-            "--model=registered-model",
+            "--model=example-model",
             "--reasoning-effort=off",
         ],
     ));
@@ -319,7 +319,7 @@ fn pi_followup_passes_saved_id_and_registered_options() {
     let pid = project.root.join("fake-pi-resume.pid");
     write_pi_script(
         &fake,
-        r#"[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = '--mode rpc --approve --session-id saved-id --model registered-model --thinking off' ]
+        r#"[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = '--mode rpc --approve --session-id saved-id --model example-model --thinking off' ]
 [ "$#" = 9 ]
 IFS= read -r prompt
 case "$prompt" in *'"message":"Follow-up"'*) ;; *) exit 1 ;; esac
@@ -357,7 +357,7 @@ while IFS= read -r ignored; do :; done
         assert_success(&output);
         assert_record(&project, id, "completed", "pi", "saved-id");
         let contents = fs::read_to_string(&record).unwrap();
-        assert!(contents.contains("model = \"registered-model\""));
+        assert!(contents.contains("model = \"example-model\""));
         assert!(contents.contains("reasoning_effort = \"off\""));
         assert_reaped(&pid);
     }
@@ -556,7 +556,7 @@ fn test_stop_rejects_running_record_without_system_without_mutation() {
 #[test]
 fn test_codex_shared_control_stop_keeps_owner_outcome_and_cleanup() {
     let project = Project::new();
-    let agent_id = project.register_agent("codex-process-abort", Some("codex"));
+    let agent_id = project.create_agent_with_system("codex-process-abort", Some("codex"));
     let bin = project.root.join("fake-bin");
     fs::create_dir(&bin).unwrap();
     let fake = bin.join("codex");

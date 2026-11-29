@@ -183,7 +183,7 @@ fn user_checkout_preserves_index_refs_and_git_config_while_index_is_locked() {
 }
 
 #[test]
-fn invalid_registration_options_do_not_create_records() {
+fn invalid_agent_new_options_do_not_create_records() {
     let project = Project::initialized();
     for (system, flag, diagnostic) in [
         (

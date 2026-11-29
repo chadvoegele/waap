@@ -51,7 +51,7 @@ status = "pending"
 Implement the file picker
 ```
 
-Next register an agent to work on the ticket. Pi is the default backend; choose a different backend with `--system` at registration.
+Next, create an agent to work on the ticket. Pi is the default backend; choose a different backend with `waap agent new --system`.
 
 ```sh
 waap agent new --name "File Picker Implementer"
@@ -94,7 +94,7 @@ After the turn ends, resume a Pi session by sending another `waap agent prompt` 
 For more complex workflows, follow the same idea but with multiple tickets and use a `waap` loop:
 
 1. While there are unblocked tickets,
-    1. Register agents to complete the work.
+    1. Create agents to complete the work.
     2. Send each agent its task with `agent prompt --delivery=start`.
     3. Add new tickets as needed.
 

@@ -57,7 +57,7 @@ pub(crate) enum Delivery {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AgentCommand {
-    /// Register an agent without starting a backend session.
+    /// Create an agent without starting a backend session.
     New {
         #[arg(long)]
         name: Option<String>,
@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_registration_options() {
+    fn parses_agent_new_options() {
         let cli = Cli::try_parse_from([
             "waap",
             "agent",

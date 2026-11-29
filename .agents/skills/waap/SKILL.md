@@ -21,7 +21,7 @@ $ cat cool_feature.md | waap ticket new --name "Cool Feature"
 
 This creates a ticket at `${waap_data}/tickets/<ticket-id>/ticket.md`. Ticket IDs start with `tt-` and use lowercase filesystem-safe slugs, e.g. `tt-cool-feature`.
 
-Next, register an agent and send it instructions that refer to the ticket. Put those instructions in a separate Markdown file, for example `task.md`.
+Next, create an agent and send it instructions that refer to the ticket. Put those instructions in a separate Markdown file, for example `task.md`.
 
 ```sh
 agent_id=$(waap --output-format json agent new --system pi | jq -er '.agent_id')
@@ -128,7 +128,7 @@ system = "pi"
 +++
 ```
 
-`system` is the registered backend. WAAP saves `session_id` after the backend provides it. The optional `model` and `reasoning_effort` fields come from registration.
+`system` is the backend selected with `agent new`. WAAP saves `session_id` after the backend provides it. The optional `model` and `reasoning_effort` fields can be set with `agent new`.
 
 ## CLI Reference
 
@@ -157,7 +157,7 @@ waap ticket update --ticket-id tt-example-feature --set-status in-progress
 waap ticket update --ticket-id tt-example-feature --set-status completed
 ```
 
-Register an agent. Choose `pi` (the default), `codex`, `claude`, or `opencode`. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
+Create an agent. Choose `pi` (the default), `codex`, `claude`, or `opencode`. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
 
 ```sh
 agent_id=$(waap --output-format json agent new --system pi \
@@ -193,7 +193,7 @@ To effectively use waap, follow this loop:
 
 1. Create tickets for work to be done. (`cat ticket.md | waap ticket new ...`)
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
-    1. Register agents to complete the work. (`waap agent new ...`)
+    1. Create agents to complete the work. (`waap agent new ...`)
     2. Send each agent its task. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
     3. Add new tickets as needed. (`cat new_ticket.md | waap ticket new ...`)
 
@@ -203,9 +203,9 @@ To build a software factory, follow this loop:
 
 1. Draft a `spec.md` including any diagrams, or associated files describing the program.
 1. Create a planner ticket to create tickets for implementing the program. (`cat ticket.md | waap ticket new ...`)
-1. Register a planner and send it the planning instructions with `waap agent prompt --agent-id "$planner_id" --delivery=start`.
+1. Create a planner and send it the planning instructions with `waap agent prompt --agent-id "$planner_id" --delivery=start`.
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
-    1. Register developers. (`waap agent new ...`)
+    1. Create developer agents. (`waap agent new ...`)
     1. Send each developer its instructions. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
     1. Run end-to-end tests.
     1. Verify all aspects of the spec have been implemented.
