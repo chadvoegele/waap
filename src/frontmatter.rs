@@ -4,7 +4,8 @@ use std::path::Path;
 
 use ::toml::Value;
 
-pub(crate) fn serialize_record(frontmatter_lines: &str, body: &str) -> String {
+pub(crate) fn serialize_record(frontmatter_lines: &str, body: Option<&str>) -> String {
+    let body = body.unwrap_or_default();
     format!("+++\n{frontmatter_lines}+++\n{body}")
 }
 
@@ -228,7 +229,20 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{parse_frontmatter, parse_frontmatter_from_contents};
+    use super::{parse_frontmatter, parse_frontmatter_from_contents, serialize_record};
+
+    #[test]
+    fn serialize_record_appends_a_body_only_when_supplied() {
+        let lines = "status = \"ready\"\n";
+        assert_eq!(
+            serialize_record(lines, None),
+            "+++\nstatus = \"ready\"\n+++\n"
+        );
+        assert_eq!(
+            serialize_record(lines, Some("# Body\r\n")),
+            "+++\nstatus = \"ready\"\n+++\n# Body\r\n"
+        );
+    }
 
     #[test]
     fn file_and_contents_parsers_share_the_same_diagnostics() {

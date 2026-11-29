@@ -183,7 +183,7 @@ pub(crate) fn write_ticket_record(
     body: &str,
 ) -> io::Result<()> {
     let path = ticket_path(waap_root, ticket_id);
-    let contents = serialize_record(&metadata.to_frontmatter_lines(), body);
+    let contents = serialize_record(&metadata.to_frontmatter_lines(), Some(body));
     crate::state::write_record_atomically(&path, &contents)
 }
 
