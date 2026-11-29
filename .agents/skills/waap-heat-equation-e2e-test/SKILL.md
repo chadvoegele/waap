@@ -15,8 +15,8 @@ This skill describes an end-to-end waap test by making a simple 2D heat equation
 4. Run a waap planner agent for that ticket.
 5. Repeatedly run waap developer agents for unblocked pending tickets.
 6. While the visualization developer is running, steer it to write the final ASCII-art visualization to `final-heatmap.txt` and commit it.
-7. After that turn completes, record the developer's session ID. Send a follow-up prompt to the same agent: “Move the heat source to a different edge and rerun the simulation. Keep the original setup as the default and commit the new visualization as `moved-heatmap.txt`.”
-8. Verify that the follow-up completes with the same session ID. Run both configurations and check that their visualizations differ, match the corresponding committed heatmaps, and pass numerical verification.
+7. After that turn completes, send a follow-up prompt to the same WAAP agent: “Move the heat source to a different edge and rerun the simulation. Keep the original setup as the default and commit the new visualization as `moved-heatmap.txt`.”
+8. Run both configurations and check that their visualizations differ, match the corresponding committed heatmaps, and pass numerical verification.
 
 ## Runtime Prerequisites
 
@@ -79,7 +79,7 @@ The end-to-end run succeeds only when:
 3. The generated heat equation program runs.
 4. The verification command passes.
 5. Steering is accepted and the committed `final-heatmap.txt` matches the program's final visualization.
-6. The follow-up completes with the same session ID and produces a different, reproducible heatmap with the source on a different edge.
+6. The same WAAP agent completes the follow-up and produces a different, reproducible heatmap with the source on a different edge.
 7. The result is documented with the temporary repository path and commands used.
 
 If any step fails, fix the workflow or generated project and rerun from the failed step until the program is verified.
