@@ -51,7 +51,7 @@ status = "pending"
 Implement the file picker
 ```
 
-Next, create an agent to work on the ticket. Pi is the default backend; choose a different backend with `waap agent new --system`.
+Next register an agent to work on the ticket. Pi is the default backend; choose a different backend with `--system` at registration.
 
 ```sh
 waap agent new --name "File Picker Implementer"
