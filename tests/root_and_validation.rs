@@ -73,17 +73,6 @@ fn unrelated_commands_work_without_runtime_directory() {
         ("", vec!["check"]),
         ("", vec!["agent", "get", "--agent-id", "aa-test"]),
         ("", vec!["agent", "list"]),
-        (
-            "",
-            vec![
-                "agent",
-                "update",
-                "--agent-id",
-                "aa-test",
-                "--set-name",
-                "Renamed",
-            ],
-        ),
         ("", vec!["agent", "stop"]),
         ("", vec!["ticket", "get", "--ticket-id", "tt-task"]),
         ("", vec!["ticket", "list"]),

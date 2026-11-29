@@ -1,7 +1,7 @@
 +++
 status = "final"
 created = 2026-11-26
-last_update = 2026-11-28
+last_update = 2026-11-29
 +++
 
 # Agent prompt delivery
@@ -93,7 +93,7 @@ Each WAAP process that starts a turn owns only that turn and exits after settlem
 
 WAAP must claim `running` atomically under the shared state directory lock before starting backend work. Only one invocation may own a turn. Release the lock before backend work or waits on the live owner. Record changes use the existing atomic writes; these commands must not modify Git state or report commit hashes. The invocation that starts a turn stays attached through cleanup and persists the backend outcome. Stopping a `ready` agent leaves no session to resume. `agent stop` without an ID targets only `running` agents.
 
-Rejected commands do not change status; `failed` has no outgoing transition in this release. `agent update --set-name` changes the display name without changing the ID. Only lifecycle commands may write the status and session ID.
+Rejected commands do not change status; `failed` has no outgoing transition in this release. Only lifecycle commands may write the status and session ID.
 
 ### Execution directory
 
@@ -101,7 +101,7 @@ Preserve the existing [launch behavior](spec.md#execution-directory): start the 
 
 ## Compatibility
 
-`agent prompt` replaces `agent run` and `agent steer`; callers that require steering only must use `--delivery=steer`. Scripts must move prompt redirection from `new` to `prompt` and select the backend at `new`. Existing records without `system` remain readable. Register a new agent to start a turn if the old record has no registered backend.
+`agent prompt` replaces `agent run` and `agent steer`; callers that require steering only must use `--delivery=steer`. Scripts must move prompt redirection from `new` to `prompt` and select the backend at `new`. `agent update` is removed; WAAP manages status and session IDs. Existing records without `system` remain readable. Register a new agent to start a turn if the old record has no registered backend.
 
 ## Future scope
 
@@ -110,7 +110,7 @@ Preserve the existing [launch behavior](spec.md#execution-directory): start the 
 ## Verification
 
 - Verify registration with and without `--name`, including stored names, slug collisions, and generated IDs. Verify that `new` records the explicit or default backend without reading stdin or opening a session.
-- Verify lifecycle transitions and that steering, rejected commands, and name updates leave status unchanged.
+- Verify lifecycle transitions and that steering and rejected commands leave status unchanged.
 - Verify exact text delivery from `--text` and redirected Markdown. Reject missing or blank input and `--image` without changing state. Verify no prompt content is written to `agent.md`.
 - Verify a fresh Pi turn persists the first ID. Verify a follow-up forwards the saved ID and preserves it in state. With real Pi and a local provider fixture, verify the follow-up uses the existing conversation.
 - Verify all three delivery modes against active and idle agents, including that omitting `--delivery` behaves like explicit `asap`. Verify that starting a turn streams backend output without adding a field or event announcing the selected delivery mode. Verify that `--delivery=queue` is rejected without changing state.

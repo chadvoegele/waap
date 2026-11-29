@@ -248,32 +248,16 @@ fn invalid_prompt_input_and_options_leave_the_ready_record_unchanged() {
 }
 
 #[test]
-fn agent_update_cannot_override_status_session_or_backend() {
+fn agent_update_is_not_available() {
     let project = Project::initialized();
     let report = project.json("", &["agent", "new"]);
     let id = report["agent_id"].as_str().unwrap();
     let path = project.state.join("agents").join(id).join("agent.md");
     let ready = fs::read(&path).unwrap();
-    for (flag, value) in [
-        ("--set-status", "completed"),
-        ("--set-status", "running"),
-        ("--set-session-id", "session"),
-        ("--set-system", "codex"),
-    ] {
-        let rejected = project.run("", &["agent", "update", "--agent-id", id, flag, value]);
-        assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains(flag));
-        assert_eq!(fs::read(&path).unwrap(), ready);
-    }
-    let renamed = project.json(
-        "",
-        &["agent", "update", "--agent-id", id, "--set-name", "Renamed"],
-    );
-    assert_eq!(renamed["agent_id"], id);
-    assert_eq!(renamed["metadata"]["name"], "Renamed");
-    assert_eq!(renamed["metadata"]["status"], "ready");
-    assert_eq!(renamed["metadata"]["system"], "pi");
-    assert!(renamed["metadata"]["session_id"].is_null());
+    let output = project.run("", &["agent", "update", "--agent-id", id]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand 'update'"));
+    assert_eq!(fs::read(&path).unwrap(), ready);
 }
 
 #[test]

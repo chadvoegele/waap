@@ -33,7 +33,6 @@ mod runtime;
 mod steer;
 mod stop;
 mod unsupported_commands;
-mod update;
 
 #[cfg(test)]
 static OPENCODE_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -47,7 +46,6 @@ pub(crate) use list::{list_agents, print_agent_list};
 pub(crate) use new::{create_agent, print_created_agent_report};
 pub(crate) use prompt::{prompt_agent, read_prompt};
 pub(crate) use stop::{print_agent_stop_report, stop_agents_with_systems};
-pub(crate) use update::{print_updated_agent_report, update_agent};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentMetadata {

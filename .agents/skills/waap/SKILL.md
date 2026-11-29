@@ -181,12 +181,6 @@ Codex also accepts `none` and `ultra`; Pi also accepts `off`.
 
 For OpenCode, set `OPENCODE_SERVER_URL`, `OPENCODE_SERVER_USERNAME`, `OPENCODE_SERVER_PASSWORD`, and `OPENCODE_SERVER_MODEL`. The model accepts `provider/model` or `provider/model/variant`; recognized variants are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 
-Rename an agent without changing its ID or status:
-
-```sh
-waap agent update --agent-id aa-1234abcd --set-name 'New display name'
-```
-
 WAAP records the turn's outcome automatically; do not update agent lifecycle status yourself.
 
 Prefer `--output-format json` when scripting and parse the `agent_id` or `ticket_id` fields from command output.

@@ -86,15 +86,6 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         agent_id: Option<String>,
     },
-    /// Update an existing agent's metadata.
-    Update {
-        #[arg(long)]
-        agent_id: String,
-
-        /// Change the display name without changing the agent ID or lifecycle.
-        #[arg(long)]
-        set_name: String,
-    },
     /// List existing agent ids.
     List {
         #[arg(long, value_enum)]
@@ -752,26 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_metadata_only_update() {
-        let cli = Cli::try_parse_from([
-            "waap",
-            "--output-format",
-            "json",
-            "agent",
-            "update",
-            "--agent-id",
-            "aa-test",
-            "--set-name",
-            "Renamed",
-        ])
-        .unwrap();
-        assert!(matches!(cli.output_format, OutputFormat::Json));
-        assert!(
-            matches!(cli.command, Command::Agent { command: AgentCommand::Update { agent_id, set_name } } if agent_id == "aa-test" && set_name == "Renamed")
-        );
-    }
-
-    #[test]
     fn parses_output_format_after_ticket_list_flags() {
         let cli = Cli::try_parse_from([
             "waap",
@@ -868,21 +839,5 @@ mod tests {
                 command: AgentCommand::Get { agent_id }
             } if agent_id == "aa-3881fda0"
         ));
-    }
-
-    #[test]
-    fn agent_update_rejects_lifecycle_arguments() {
-        let error = Cli::try_parse_from([
-            "waap",
-            "agent",
-            "update",
-            "--agent-id",
-            "aa-3881fda0",
-            "--set-status",
-            "pending",
-        ])
-        .unwrap_err();
-
-        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }
