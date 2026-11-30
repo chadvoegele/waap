@@ -10,8 +10,9 @@ use super::{
     claude::ClaudeBackend,
     codex::CodexBackend,
     opencode::OpencodeBackend,
-    AgentSystem,
+    AgentStatus, AgentSystem,
 };
+use crate::cli::Delivery;
 use std::future::Future;
 use tokio::sync::mpsc::Receiver;
 
@@ -113,6 +114,18 @@ pub(super) struct AbortContext<'a> {
 }
 
 impl AgentSystem {
+    pub(super) fn validate_delivery(
+        &self,
+        status: AgentStatus,
+        has_session: bool,
+        delivery: Delivery,
+    ) -> io::Result<()> {
+        match self {
+            Self::Acp => acp::validate_delivery(status, has_session, delivery),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn supports_resume(&self) -> bool {
         matches!(self, Self::Pi)
     }

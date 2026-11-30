@@ -13,6 +13,8 @@ use super::backend::{AgentSessionRun, RunOutcome, Runner, StartContext};
 use super::commands::Command;
 use super::process::{collapse_errors, AgentProcess};
 use super::unsupported_commands::await_with_unsupported_commands;
+use super::AgentStatus;
+use crate::cli::Delivery;
 use rpc::Client;
 
 mod rpc;
@@ -45,6 +47,24 @@ fn command_error() -> io::Error {
         io::ErrorKind::InvalidInput,
         "acp: set WAAP_ACP_COMMAND to an executable and optional quoted arguments, e.g. 'agy acp'",
     )
+}
+
+pub(super) fn validate_delivery(
+    status: AgentStatus,
+    has_session: bool,
+    delivery: Delivery,
+) -> io::Result<()> {
+    let message = if delivery == Delivery::Steer
+        || (status == AgentStatus::Running && delivery == Delivery::Asap)
+    {
+        "acp: steering is not supported"
+    } else if status == AgentStatus::Running || (status == AgentStatus::Ready && !has_session) {
+        // Let the shared transition reject a competing explicit start.
+        return Ok(());
+    } else {
+        "acp: only the first turn is supported; create a fresh ACP agent"
+    };
+    Err(io::Error::new(io::ErrorKind::Unsupported, message))
 }
 
 pub(super) fn active_stop_unsupported() -> io::Error {

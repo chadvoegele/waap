@@ -51,8 +51,8 @@ fn route_prompt(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> 
     let _lock = crate::state::StateLock::acquire(root)?;
     let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
-    if metadata.system == Some(AgentSystem::Acp) {
-        validate_acp_delivery(status, metadata.session_id.is_some(), delivery)?;
+    if let Some(system) = &metadata.system {
+        system.validate_delivery(status, metadata.session_id.is_some(), delivery)?;
     }
     if status == AgentStatus::Running && delivery != Delivery::Start {
         return Ok(Route::Steer);
@@ -88,24 +88,6 @@ fn route_prompt(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> 
         backend: Box::new(backend),
         session_id: metadata.session_id,
     })
-}
-
-fn validate_acp_delivery(
-    status: AgentStatus,
-    has_session: bool,
-    delivery: Delivery,
-) -> io::Result<()> {
-    let message = if delivery == Delivery::Steer
-        || (status == AgentStatus::Running && delivery == Delivery::Asap)
-    {
-        "acp: steering is not supported"
-    } else if status == AgentStatus::Running || (status == AgentStatus::Ready && !has_session) {
-        // Let the shared transition reject a competing explicit start.
-        return Ok(());
-    } else {
-        "acp: only the first turn is supported; create a fresh ACP agent"
-    };
-    Err(io::Error::new(io::ErrorKind::Unsupported, message))
 }
 
 pub(crate) fn prompt_agent(
