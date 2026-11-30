@@ -172,7 +172,7 @@ waap agent prompt --agent-id "$agent_id" < task.md
 
 `--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID.
 
-- ACP: create a fresh agent for each turn. Set `WAAP_ACP_COMMAND` when prompting (e.g. `pid-acp` or `agy acp`). Interrupt the owning invocation to stop an active turn.
+- ACP: set `WAAP_ACP_COMMAND` on the first prompt (e.g. `pid-acp` or `agy acp`).
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
   - `CODEX_REASONING_EFFORT`: overridden by `--reasoning-effort`.
