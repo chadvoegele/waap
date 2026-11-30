@@ -5,7 +5,14 @@ use std::process::{ExitCode, ExitStatus};
 use super::commands::Command;
 #[cfg(test)]
 use super::commands::CommandError;
-use super::{claude::ClaudeBackend, codex::CodexBackend, opencode::OpencodeBackend, AgentSystem};
+use super::{
+    acp::{self, AcpBackend, AcpRunner},
+    claude::ClaudeBackend,
+    codex::CodexBackend,
+    opencode::OpencodeBackend,
+    AgentStatus, AgentSystem,
+};
+use crate::cli::Delivery;
 use std::future::Future;
 use tokio::sync::mpsc::Receiver;
 
@@ -57,6 +64,7 @@ impl AgentSessionRun {
 }
 
 pub(super) enum Runner {
+    Acp(Box<AcpRunner>),
     Claude(super::claude::ClaudeRunner),
     Codex(Box<super::codex::CodexRunner>),
     Opencode(super::opencode::OpencodeRunner),
@@ -68,6 +76,7 @@ pub(super) enum Runner {
 impl Runner {
     pub(super) async fn run(&mut self, receiver: Receiver<Command>) -> io::Result<RunOutcome> {
         match self {
+            Self::Acp(runner) => runner.run(receiver).await,
             Self::Claude(runner) => runner.run(receiver).await,
             Self::Codex(runner) => runner.run(receiver).await,
             Self::Opencode(runner) => runner.run(receiver).await,
@@ -79,6 +88,7 @@ impl Runner {
 
     pub(super) async fn cleanup(&mut self) -> io::Result<()> {
         match self {
+            Self::Acp(runner) => runner.cleanup().await,
             Self::Claude(runner) => runner.cleanup().await,
             Self::Codex(runner) => runner.cleanup().await,
             Self::Opencode(_) => Ok(()),
@@ -104,12 +114,25 @@ pub(super) struct AbortContext<'a> {
 }
 
 impl AgentSystem {
+    pub(super) fn validate_delivery(
+        &self,
+        status: AgentStatus,
+        has_session: bool,
+        delivery: Delivery,
+    ) -> io::Result<()> {
+        match self {
+            Self::Acp => acp::validate_delivery(status, has_session, delivery),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn supports_resume(&self) -> bool {
         matches!(self, Self::Pi)
     }
 }
 
 pub(super) enum Backend {
+    Acp(AcpBackend),
     Claude(ClaudeBackend),
     Codex(CodexBackend),
     Opencode(OpencodeBackend),
@@ -125,6 +148,7 @@ impl Backend {
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
         match self {
+            Self::Acp(b) => b.start(context, receiver).await,
             Self::Claude(b) => b.start(context, receiver).await,
             Self::Codex(b) => b.start(context, receiver).await,
             Self::Opencode(b) => b.start(context, receiver).await,
@@ -135,6 +159,7 @@ impl Backend {
     }
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         match self {
+            Self::Acp(_) => Err(acp::active_stop_unsupported()),
             Self::Claude(b) => b.abort(context).await,
             Self::Codex(b) => b.abort(context).await,
             Self::Opencode(b) => b.abort(context).await,
@@ -155,6 +180,7 @@ impl Backend {
 
     pub(super) fn type_name(&self) -> &'static str {
         match self {
+            Self::Acp(_) => std::any::type_name::<AcpBackend>(),
             Self::Claude(_) => std::any::type_name::<ClaudeBackend>(),
             Self::Codex(_) => std::any::type_name::<CodexBackend>(),
             Self::Opencode(_) => std::any::type_name::<OpencodeBackend>(),

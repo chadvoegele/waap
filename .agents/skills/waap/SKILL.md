@@ -157,7 +157,7 @@ waap ticket update --ticket-id tt-example-feature --set-status in-progress
 waap ticket update --ticket-id tt-example-feature --set-status completed
 ```
 
-Create an agent. Choose `pi` (the default), `codex`, `claude`, or `opencode`. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
+Create an agent. Choose `pi` (the default), `acp`, `codex`, `claude`, or `opencode`. Pi and Codex accept optional `--model` and `--reasoning-effort` settings for that agent's turns.
 
 ```sh
 agent_id=$(waap --output-format json agent new --system pi \
@@ -172,6 +172,7 @@ waap agent prompt --agent-id "$agent_id" < task.md
 
 `--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Pi supports follow-up turns on `completed` or `aborted` agents with a saved session ID.
 
+- ACP: set `WAAP_ACP_COMMAND` on the first prompt (e.g. `pid-acp` or `agy acp`).
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
   - `CODEX_REASONING_EFFORT`: overridden by `--reasoning-effort`.

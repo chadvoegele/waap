@@ -463,6 +463,7 @@ mod tests {
     #[test]
     fn parses_explicit_new_system() {
         for (name, expected) in [
+            ("acp", AgentSystem::Acp),
             ("claude", AgentSystem::Claude),
             ("codex", AgentSystem::Codex),
             ("opencode", AgentSystem::Opencode),

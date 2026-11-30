@@ -17,6 +17,7 @@ use crate::ids::{available_record_id, is_record_id};
 use crate::record::{markdown_body_after_frontmatter, WaapRecordKind};
 use crate::toml::{datetime_string, toml_string};
 
+mod acp;
 mod backend;
 mod claude;
 mod codex;
@@ -290,6 +291,7 @@ pub(crate) fn transition_agent_status(
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AgentSystem {
+    Acp,
     Opencode,
     Claude,
     Codex,
@@ -371,6 +373,7 @@ impl AgentSystem {
             ));
         }
         match self {
+            Self::Acp => options.reject_overrides(),
             Self::Claude => claude::ClaudeBackend::validate_options(options),
             Self::Codex => codex::CodexBackend::validate_options(options),
             Self::Opencode => opencode::OpencodeBackend::validate_options(options),
@@ -383,6 +386,10 @@ impl AgentSystem {
             self.validate_options(options)?;
         }
         match self {
+            AgentSystem::Acp => match options {
+                Some(_) => Ok(backend::Backend::Acp(acp::AcpBackend::from_env()?)),
+                None => Err(acp::active_stop_unsupported()),
+            },
             AgentSystem::Opencode => Ok(backend::Backend::Opencode(match options {
                 Some(_) => opencode::OpencodeBackend::from_env()?,
                 None => opencode::OpencodeBackend::default(),
@@ -403,6 +410,7 @@ impl AgentSystem {
 
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
+            AgentSystem::Acp => "acp",
             AgentSystem::Opencode => "opencode",
             AgentSystem::Claude => "claude",
             AgentSystem::Codex => "codex",
@@ -564,9 +572,9 @@ mod tests {
     }
 
     #[test]
-    fn agent_metadata_system_codex_and_pi_pass() {
+    fn agent_metadata_accepts_builtin_system_labels() {
         let path = PathBuf::from("agent.md");
-        for system in ["codex", "pi"] {
+        for system in AgentSystem::labels() {
             let toml = format!(
                 "creation_date = 2026-06-18T15:00:34Z\nstatus = \"ready\"\nsystem = \"{system}\"\n"
             );
