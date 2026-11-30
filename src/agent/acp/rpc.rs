@@ -24,15 +24,18 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
     }
 
     pub(super) async fn initialize(&mut self) -> io::Result<()> {
+        const PROTOCOL_VERSION: u64 = 1;
         let result = self
             .request(
                 "initialize",
-                json!({"protocolVersion":1, "clientCapabilities":{}}),
+                json!({"protocolVersion":PROTOCOL_VERSION, "clientCapabilities":{}}),
                 None,
             )
             .await?;
-        if result["protocolVersion"].as_u64() != Some(1) {
-            return Err(invalid("expected protocolVersion 1 from server"));
+        if result["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
+            return Err(invalid(format!(
+                "expected protocolVersion {PROTOCOL_VERSION} from server"
+            )));
         }
         Ok(())
     }
@@ -80,31 +83,35 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             .await?;
         let mut bytes = Vec::new();
         loop {
-            bytes.clear();
-            if self.reader.read_until(b'\n', &mut bytes).await? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "server stdout closed before response",
-                ));
-            }
-            if !bytes.ends_with(b"\n") {
-                return Err(invalid("unterminated JSON-RPC frame"));
-            }
-            let frame: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                invalid(format!(
-                    "invalid JSON-RPC frame at column {}",
-                    error.column()
-                ))
-            })?;
-            if frame["jsonrpc"] != "2.0" {
-                return Err(invalid("expected a JSON-RPC 2.0 message"));
-            }
-            if let Some(method) = frame.get("method") {
-                self.handle_method(method, &frame, session).await?;
-            } else {
+            let frame = self.read_frame(&mut bytes).await?;
+            let Some(method) = frame.get("method") else {
                 return decode_response(frame, id);
-            }
+            };
+            self.handle_method(method, &frame, session).await?;
         }
+    }
+
+    async fn read_frame(&mut self, bytes: &mut Vec<u8>) -> io::Result<Value> {
+        bytes.clear();
+        if self.reader.read_until(b'\n', bytes).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server stdout closed before response",
+            ));
+        }
+        if !bytes.ends_with(b"\n") {
+            return Err(invalid("unterminated JSON-RPC frame"));
+        }
+        let frame: Value = serde_json::from_slice(bytes).map_err(|error| {
+            invalid(format!(
+                "invalid JSON-RPC frame at column {}",
+                error.column()
+            ))
+        })?;
+        if frame["jsonrpc"] != "2.0" {
+            return Err(invalid("expected a JSON-RPC 2.0 message"));
+        }
+        Ok(frame)
     }
 
     async fn handle_method(
@@ -125,21 +132,14 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             return Err(invalid("invalid JSON-RPC method envelope"));
         }
         if let Some(id) = frame.get("id") {
-            if !id.is_number() && !id.is_string() {
-                return Err(invalid("invalid server request ID"));
-            }
-            let response = if method == "session/request_permission" {
-                json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":{"outcome":"cancelled"}}})
-            } else {
-                json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not found"}})
-            };
-            return self.send(response).await;
+            return self.send(reply_to_server_request(method, id)?).await;
         }
-        if method == "session/update" {
-            if let Some(text) = assistant_text(&frame["params"], session)? {
-                self.output.write_all(text.as_bytes()).await?;
-                self.output.flush().await?;
-            }
+        if method != "session/update" {
+            return Ok(());
+        }
+        if let Some(text) = assistant_text(&frame["params"], session)? {
+            self.output.write_all(text.as_bytes()).await?;
+            self.output.flush().await?;
         }
         Ok(())
     }
@@ -152,9 +152,19 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
     }
 }
 
+fn reply_to_server_request(method: &str, id: &Value) -> io::Result<Value> {
+    if !id.is_number() && !id.is_string() {
+        return Err(invalid("invalid server request ID"));
+    }
+    if method == "session/request_permission" {
+        return Ok(json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":{"outcome":"cancelled"}}}));
+    }
+    Ok(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not found"}}))
+}
+
 fn decode_response(mut frame: Value, id: u64) -> io::Result<Value> {
     if frame["id"].as_u64() != Some(id) {
-        return Err(invalid("missing or unmatched JSON-RPC response ID"));
+        return Err(invalid(format!("expected JSON-RPC response ID {id}")));
     }
     match (frame.get("result"), frame.get("error")) {
         (Some(_), None) => Ok(frame["result"].take()),
@@ -220,6 +230,12 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{frame}: {error}");
             assert!(client.output.is_empty());
         }
+    }
+
+    #[test]
+    fn reports_the_expected_response_id() {
+        let error = decode_response(json!({"id": 9, "result": {}}), 7).unwrap_err();
+        assert_eq!(error.to_string(), "expected JSON-RPC response ID 7");
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ mod common;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -201,8 +201,12 @@ impl Drop for Owner {
 }
 
 fn read_json_lines(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("could not read {}: {error}", path.display()),
+    };
+    contents
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
@@ -228,7 +232,7 @@ fn assert_rejected(output: Output, detail: &str) {
     assert!(!output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(detail),
-        "{output:?}"
+        "expected {detail:?} in stderr: {output:?}"
     );
 }
 
@@ -317,18 +321,16 @@ fn registration_and_invalid_commands_do_not_launch_or_claim() {
 fn a_syntactically_valid_missing_executable_fails_after_claim() {
     let project = Project::new();
     project.register();
-    assert_rejected(
-        project
-            .cli()
-            .env(
-                "WAAP_ACP_COMMAND",
-                format!("'{}'", project.file("missing").display()),
-            )
-            .args(["agent", "prompt", "--agent-id", ID, "--text=test"])
-            .output()
-            .unwrap(),
-        "acp spawn:",
-    );
+    let output = project
+        .cli()
+        .env(
+            "WAAP_ACP_COMMAND",
+            format!("'{}'", project.file("missing").display()),
+        )
+        .args(["agent", "prompt", "--agent-id", ID, "--text=test"])
+        .output()
+        .unwrap();
+    assert_rejected(output, "check that WAAP_ACP_COMMAND names an executable");
     project.assert_record("failed", None);
     assert!(!project.socket().exists());
 }
