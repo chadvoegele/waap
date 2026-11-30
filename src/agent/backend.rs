@@ -5,7 +5,13 @@ use std::process::{ExitCode, ExitStatus};
 use super::commands::Command;
 #[cfg(test)]
 use super::commands::CommandError;
-use super::{claude::ClaudeBackend, codex::CodexBackend, opencode::OpencodeBackend, AgentSystem};
+use super::{
+    acp::{self, AcpBackend, AcpRunner},
+    claude::ClaudeBackend,
+    codex::CodexBackend,
+    opencode::OpencodeBackend,
+    AgentSystem,
+};
 use std::future::Future;
 use tokio::sync::mpsc::Receiver;
 
@@ -57,7 +63,7 @@ impl AgentSessionRun {
 }
 
 pub(super) enum Runner {
-    Acp(Box<super::acp::AcpRunner>),
+    Acp(Box<AcpRunner>),
     Claude(super::claude::ClaudeRunner),
     Codex(Box<super::codex::CodexRunner>),
     Opencode(super::opencode::OpencodeRunner),
@@ -113,7 +119,7 @@ impl AgentSystem {
 }
 
 pub(super) enum Backend {
-    Acp(super::acp::AcpBackend),
+    Acp(AcpBackend),
     Claude(ClaudeBackend),
     Codex(CodexBackend),
     Opencode(OpencodeBackend),
@@ -140,7 +146,7 @@ impl Backend {
     }
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         match self {
-            Self::Acp(_) => Err(super::acp::active_stop_unsupported()),
+            Self::Acp(_) => Err(acp::active_stop_unsupported()),
             Self::Claude(b) => b.abort(context).await,
             Self::Codex(b) => b.abort(context).await,
             Self::Opencode(b) => b.abort(context).await,
@@ -161,7 +167,7 @@ impl Backend {
 
     pub(super) fn type_name(&self) -> &'static str {
         match self {
-            Self::Acp(_) => std::any::type_name::<super::acp::AcpBackend>(),
+            Self::Acp(_) => std::any::type_name::<AcpBackend>(),
             Self::Claude(_) => std::any::type_name::<ClaudeBackend>(),
             Self::Codex(_) => std::any::type_name::<CodexBackend>(),
             Self::Opencode(_) => std::any::type_name::<OpencodeBackend>(),
