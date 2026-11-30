@@ -54,15 +54,14 @@ pub(super) fn validate_delivery(
     has_session: bool,
     delivery: Delivery,
 ) -> io::Result<()> {
-    let message = if delivery == Delivery::Steer
-        || (status == AgentStatus::Running && delivery == Delivery::Asap)
-    {
-        "acp: steering is not supported"
-    } else if status == AgentStatus::Running || (status == AgentStatus::Ready && !has_session) {
+    let message = match (status, delivery) {
+        (_, Delivery::Steer) | (AgentStatus::Running, Delivery::Asap) => {
+            "acp: steering is not supported"
+        }
         // Let the shared transition reject a competing explicit start.
-        return Ok(());
-    } else {
-        "acp: only the first turn is supported; create a fresh ACP agent"
+        (AgentStatus::Running, Delivery::Start) => return Ok(()),
+        (AgentStatus::Ready, _) if !has_session => return Ok(()),
+        _ => "acp: only the first turn is supported; create a fresh ACP agent",
     };
     Err(io::Error::new(io::ErrorKind::Unsupported, message))
 }
@@ -95,7 +94,8 @@ impl AcpBackend {
         context: StartContext<'_>,
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
-        let mut signals = OwnerSignals::register().map_err(|error| stage("spawn", error))?;
+        let mut signals =
+            OwnerSignals::register().map_err(|error| stage("register signals", error))?;
         let mut command = tokio::process::Command::new(&self.launch.program);
         command
             .args(&self.launch.args)
@@ -103,8 +103,12 @@ impl AcpBackend {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut process =
-            AgentProcess::spawn(&mut command).map_err(|error| stage("spawn", error))?;
+        let mut process = AgentProcess::spawn(&mut command).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("acp spawn: {error}; check that WAAP_ACP_COMMAND names an executable"),
+            )
+        })?;
         let (client, session_id) =
             match establish_session(&mut process, &mut signals, context.repository_root).await {
                 Ok(session) => session,
@@ -131,13 +135,13 @@ async fn establish_session(
     signals: &mut OwnerSignals,
     cwd: &Path,
 ) -> io::Result<(StdioClient, String)> {
-    let stdin = process.take_stdin();
-    let stdout = process.take_stdout();
-    let mut client = Client::new(
-        BufReader::new(stdout.map_err(|error| stage("spawn", error))?),
-        stdin.map_err(|error| stage("spawn", error))?,
-        tokio::io::stdout(),
-    );
+    let stdin = process
+        .take_stdin()
+        .map_err(|error| stage("stdio", error))?;
+    let stdout = process
+        .take_stdout()
+        .map_err(|error| stage("stdio", error))?;
+    let mut client = Client::new(BufReader::new(stdout), stdin, tokio::io::stdout());
     signals.startup("initialize", client.initialize()).await?;
     let session_id = signals
         .startup("session/new", client.new_session(cwd))
