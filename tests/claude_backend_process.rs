@@ -214,6 +214,22 @@ fn claude_starts_and_reloads_the_same_session_with_stored_options() {
         ]));
     }
     assert_ne!(inputs[0]["input"]["uuid"], inputs[1]["input"]["uuid"]);
+    // The fake records end_session and exits without acknowledging it.
+    let ends = fixture.read_frames("end_session.jsonl");
+    assert_eq!(ends.len(), 2);
+    assert_ne!(ends[0]["request_id"], ends[1]["request_id"]);
+}
+
+#[test]
+fn successful_result_completes_when_claude_already_closed_its_input() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .prompt()
+        .env("FAKE_CLAUDE_MODE", "closed-input")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(fixture.state()["status"], "completed");
 }
 
 #[test]
