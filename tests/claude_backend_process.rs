@@ -217,6 +217,32 @@ fn claude_starts_and_reloads_the_same_session_with_stored_options() {
 }
 
 #[test]
+fn successful_result_completes_when_claude_lingers_after_stdin_closes() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .prompt()
+        .env("FAKE_CLAUDE_MODE", "linger")
+        .env("WAAP_LOG_LEVEL", "warn")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("terminating it after its successful result"),
+        "{output:?}"
+    );
+    let pid = fs::read_to_string(fixture.root.path().join("linger.pid")).unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    let first = fixture.state();
+    assert_eq!(first["status"], "completed");
+    assert_success(&fixture.prompt().output().unwrap());
+    assert_eq!(fixture.state(), first);
+    let inputs = fixture.input();
+    assert_eq!(inputs[1]["args"][1], "--resume");
+    assert_eq!(inputs[1]["args"][2], first["session_id"]);
+}
+
+#[test]
 fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
     let fixture = Fixture::new();
     let run = fixture.active("stop");

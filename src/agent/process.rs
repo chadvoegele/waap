@@ -48,6 +48,10 @@ impl AgentProcess {
             .take()
             .ok_or_else(|| io::Error::other("agent process stdout is unavailable"))
     }
+    #[cfg(test)]
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
     pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.wait_for(ExitExpectation::Normal).await
     }
