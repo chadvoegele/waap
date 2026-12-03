@@ -186,15 +186,14 @@ impl Steering {
     }
 
     fn matches_result(&self, event: &Value) -> bool {
-        event["user_message_uuid"] == self.id
-            || event["user_message_uuids"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| *id == self.id))
+        answers(event, &self.id)
     }
 }
 
 struct RunState {
     initial_id: String,
+    /// Claude reported a lifecycle event for the initial prompt, so its result carries the prompt's ID.
+    correlates: bool,
     active: bool,
     steering: Option<Steering>,
     interrupt: Option<Interrupt>,
@@ -210,6 +209,7 @@ impl RunState {
     fn new(initial_id: String) -> Self {
         Self {
             initial_id,
+            correlates: false,
             active: false,
             steering: None,
             interrupt: None,
@@ -219,8 +219,9 @@ impl RunState {
     fn observe_event(&mut self, session_id: &str, event: Value) -> io::Result<Option<Settlement>> {
         match event["type"].as_str() {
             Some("command_lifecycle") if event["session_id"] == session_id => {
-                if event["command_uuid"] == self.initial_id && event["state"] == "started" {
-                    self.active = true;
+                if event["command_uuid"] == self.initial_id {
+                    self.correlates = true;
+                    self.active |= event["state"] == "started";
                 }
                 if let Some(steering) = &mut self.steering {
                     steering.observe_lifecycle(&event, self.interrupt.is_some())?;
@@ -239,6 +240,13 @@ impl RunState {
         result: Value,
     ) -> io::Result<Option<Settlement>> {
         let Some(steering) = &mut self.steering else {
+            // E.g. a stale background task result while a resumed prompt is queued.
+            // Without lifecycle events (older Claude Code), the first result settles.
+            if self.correlates && result["is_error"] == false && !answers(&result, &self.initial_id)
+            {
+                log::debug!("ignoring a Claude result that does not answer the prompt");
+                return Ok(None);
+            }
             return Ok(Some(Settlement::Result(result)));
         };
         if steering.matches_result(&result) {
@@ -587,6 +595,14 @@ impl ClaudeRunner {
         self.writer.take();
         self.process.terminate().await
     }
+}
+
+/// Whether `result` names user message `id` as one it answers.
+fn answers(result: &Value, id: &str) -> bool {
+    result["user_message_uuid"] == id
+        || result["user_message_uuids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|uuid| uuid == id))
 }
 
 fn build_user_message(session_id: &str, id: &str, prompt: &str) -> Value {

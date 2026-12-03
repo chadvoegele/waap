@@ -110,6 +110,19 @@ if mode in ('stop', 'reject', 'signal'):
         send(type='result', is_error=True, session_id=session, subtype='error_during_execution')
         assert sys.stdin.read() == ''
         sys.exit(1)
+if mode.startswith('stale-'):
+    # A resumed prompt queued behind a stopped background task's notification.
+    lifecycle('queued', first['uuid'])
+    send(type='system', subtype='task_notification', session_id=session)
+    send(type='result', is_error=False, session_id=session, subtype='success', result='')
+    send(type='result', is_error=False, session_id=session, subtype='success', user_message_uuid='other', result='')
+    if mode == 'stale-only':
+        sys.exit(0)
+    lifecycle('started', first['uuid'])
+    send(type='result', is_error=False, session_id=session, subtype='success', user_message_uuids=[first['uuid']],
+         result='done')
+    end_session()
+    sys.exit(0)
 if mode == 'no-result':
     sys.exit(0)
 if mode == 'malformed':
