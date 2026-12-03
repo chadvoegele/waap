@@ -122,6 +122,7 @@ impl ClaudeBackend {
                 prompt: context.prompt.into(),
                 sigterm,
                 sigint,
+                shutdown_timeout: TIMEOUT,
             })),
             receiver,
         ))
@@ -137,6 +138,7 @@ pub(super) struct ClaudeRunner {
     prompt: String,
     sigterm: Signal,
     sigint: Signal,
+    shutdown_timeout: Duration,
 }
 
 struct Interrupt {
@@ -476,12 +478,29 @@ impl ClaudeRunner {
             ));
         }
         writeln!(io::stdout().lock(), "{result}")?;
+        if !is_error {
+            return self.finish_success().await;
+        }
         let outcome =
             RunOutcome::from_exit_status(self.close_and_wait(ExitExpectation::Normal).await?);
-        if is_error && outcome == RunOutcome::Completed {
+        if outcome == RunOutcome::Completed {
             return Err(io::Error::other("Claude reported an unsuccessful result"));
         }
         Ok(outcome)
+    }
+
+    /// The turn already succeeded, so a child that lingers after stdin closes
+    /// is terminated rather than failing the turn.
+    async fn finish_success(&mut self) -> io::Result<RunOutcome> {
+        match self.close_and_wait(ExitExpectation::Normal).await {
+            Ok(status) => Ok(RunOutcome::from_exit_status(status)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                log::warn!("{error}; terminating it after its successful result");
+                self.process.terminate().await?;
+                Ok(RunOutcome::Completed)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn finish_interrupt(&mut self) -> io::Result<RunOutcome> {
@@ -512,12 +531,14 @@ impl ClaudeRunner {
                 }
             }
         };
-        tokio::time::timeout(TIMEOUT, drain).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Claude did not exit after stdin closed",
-            )
-        })?
+        tokio::time::timeout(self.shutdown_timeout, drain)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Claude did not exit after stdin closed",
+                )
+            })?
     }
 
     pub(super) async fn cleanup(&mut self) -> io::Result<()> {
@@ -590,4 +611,61 @@ async fn read_record(
         return Err(io::Error::other("Claude protocol record is missing type"));
     }
     Ok(Some(event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    const SESSION: &str = "00000000-0000-4000-8000-000000000000";
+
+    /// Starts a child that emits a result for the first prompt and then
+    /// ignores stdin EOF.
+    fn lingering_runner(is_error: bool) -> (ClaudeRunner, u32) {
+        let result = json!({"type": "result", "is_error": is_error, "session_id": SESSION});
+        let mut command = ProcessCommand::new("sh");
+        command
+            .args([
+                "-c",
+                &format!("read -r _; echo '{result}'; exec sleep 3600"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut process = AgentProcess::spawn(&mut command).unwrap();
+        let pid = process.pid().unwrap();
+        let writer = process.take_stdin().unwrap();
+        let reader = BufReader::new(process.take_stdout().unwrap());
+        let runner = ClaudeRunner {
+            process,
+            reader,
+            writer: Some(writer),
+            frame: Vec::new(),
+            session_id: SESSION.into(),
+            prompt: "prompt".into(),
+            sigterm: signal(SignalKind::terminate()).unwrap(),
+            sigint: signal(SignalKind::interrupt()).unwrap(),
+            shutdown_timeout: Duration::from_millis(200),
+        };
+        (runner, pid)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(target_os = "linux")]
+    async fn successful_result_survives_shutdown_timeout_and_reaps_child() {
+        let (mut runner, pid) = lingering_runner(false);
+        let (_sender, receiver) = mpsc::channel(1);
+        assert_eq!(runner.run(receiver).await.unwrap(), RunOutcome::Completed);
+        // A zombie keeps its /proc entry, so absence proves the child was reaped.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsuccessful_result_still_fails_on_shutdown_timeout() {
+        let (mut runner, _) = lingering_runner(true);
+        let (_sender, receiver) = mpsc::channel(1);
+        let error = runner.run(receiver).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        runner.cleanup().await.unwrap();
+    }
 }

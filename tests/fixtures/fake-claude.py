@@ -104,6 +104,11 @@ if mode == 'no-result':
 if mode == 'malformed':
     print('not JSON', flush=True)
     sys.exit(0)
+if mode == 'linger':
+    # Succeed, then ignore stdin EOF until WAAP terminates the process.
+    Path('linger.pid').write_text(str(os.getpid()))
+    send(type='result', is_error=False, session_id=session, subtype='success', result='done')
+    time.sleep(3600)
 send(type='result', is_error=mode == 'result-error', session_id='wrong-session' if mode == 'wrong-session' else session,
      subtype='success', result='done')
 assert sys.stdin.read() == ''
