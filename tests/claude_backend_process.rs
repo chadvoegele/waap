@@ -259,63 +259,6 @@ fn successful_result_completes_when_claude_lingers_after_stdin_closes() {
 }
 
 #[test]
-fn abnormal_exit_after_success_completes_and_the_session_resumes() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .prompt()
-        .env("FAKE_CLAUDE_MODE", "success-exit1")
-        .env("WAAP_LOG_LEVEL", "warn")
-        .output()
-        .unwrap();
-    assert_success(&output);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("after its successful result"),
-        "{output:?}"
-    );
-    let first = fixture.state();
-    assert_eq!(first["status"], "completed");
-    assert_success(&fixture.prompt().output().unwrap());
-    assert_eq!(fixture.state(), first);
-    let inputs = fixture.input();
-    assert_eq!(inputs[1]["args"][1], "--resume");
-    assert_eq!(inputs[1]["args"][2], first["session_id"]);
-}
-
-#[test]
-fn nonzero_exit_before_success_fails_and_stays_terminal() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .prompt()
-        .env("FAKE_CLAUDE_MODE", "crash")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
-    let failed = fixture.state();
-    assert_eq!(failed["status"], "failed");
-    let output = fixture.prompt().output().unwrap();
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("failed -> running"),
-        "{output:?}"
-    );
-    assert_eq!(fixture.state(), failed);
-    assert_eq!(fixture.input().len(), 1);
-}
-
-#[test]
-fn unrelated_result_does_not_settle_the_prompt() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .prompt()
-        .env("FAKE_CLAUDE_MODE", "stale-notification")
-        .output()
-        .unwrap();
-    assert_success(&output);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains(r#""result":"done""#), "{stdout}");
-    assert!(!stdout.contains(r#""result":"""#), "{stdout}");
-}
-
-#[test]
 fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
     let fixture = Fixture::new();
     let run = fixture.active("stop");

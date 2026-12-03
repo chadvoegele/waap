@@ -8,8 +8,6 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 pub(super) enum ExitExpectation {
     Normal,
     Interrupted,
-    /// The backend already reported its final result; the caller logs any abnormal exit.
-    AfterResult,
 }
 
 pub(super) struct AgentProcess {
@@ -66,7 +64,6 @@ impl AgentProcess {
         let context = match expectation {
             ExitExpectation::Normal => None,
             ExitExpectation::Interrupted => Some("WAAP requested interruption"),
-            ExitExpectation::AfterResult => Some("after the final result"),
         };
         self.record_exit(status, context);
         Ok(status)

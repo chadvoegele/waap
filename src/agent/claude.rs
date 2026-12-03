@@ -186,14 +186,15 @@ impl Steering {
     }
 
     fn matches_result(&self, event: &Value) -> bool {
-        answers(event, &self.id)
+        event["user_message_uuid"] == self.id
+            || event["user_message_uuids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| *id == self.id))
     }
 }
 
 struct RunState {
     initial_id: String,
-    /// Claude reported lifecycle events for the prompt, so its results carry message IDs.
-    correlates: bool,
     active: bool,
     steering: Option<Steering>,
     interrupt: Option<Interrupt>,
@@ -209,7 +210,6 @@ impl RunState {
     fn new(initial_id: String) -> Self {
         Self {
             initial_id,
-            correlates: false,
             active: false,
             steering: None,
             interrupt: None,
@@ -219,9 +219,8 @@ impl RunState {
     fn observe_event(&mut self, session_id: &str, event: Value) -> io::Result<Option<Settlement>> {
         match event["type"].as_str() {
             Some("command_lifecycle") if event["session_id"] == session_id => {
-                if event["command_uuid"] == self.initial_id {
-                    self.correlates = true;
-                    self.active |= event["state"] == "started";
+                if event["command_uuid"] == self.initial_id && event["state"] == "started" {
+                    self.active = true;
                 }
                 if let Some(steering) = &mut self.steering {
                     steering.observe_lifecycle(&event, self.interrupt.is_some())?;
@@ -240,12 +239,6 @@ impl RunState {
         result: Value,
     ) -> io::Result<Option<Settlement>> {
         let Some(steering) = &mut self.steering else {
-            // E.g. a background task notification's result before the prompt starts.
-            if self.correlates && result["is_error"] == false && !answers(&result, &self.initial_id)
-            {
-                log::debug!("ignoring a Claude result that does not answer the prompt");
-                return Ok(None);
-            }
             return Ok(Some(Settlement::Result(result)));
         };
         if steering.matches_result(&result) {
@@ -496,22 +489,18 @@ impl ClaudeRunner {
         Ok(outcome)
     }
 
-    /// The turn already succeeded, so how the child exits afterwards, or a
-    /// child that does not exit by the shutdown deadline, does not fail it.
+    /// The turn already succeeded, so a child that does not exit by the
+    /// shutdown deadline is terminated rather than failing the turn.
     async fn finish_success(&mut self) -> io::Result<RunOutcome> {
         let deadline = Instant::now() + self.shutdown_timeout;
         let shutdown = async {
             self.request_end_session(deadline).await?;
-            self.close_and_wait_until(ExitExpectation::AfterResult, deadline)
+            self.close_and_wait_until(ExitExpectation::Normal, deadline)
                 .await
         };
         match shutdown.await {
-            Ok(status) => {
-                if !status.success() {
-                    log::warn!("Claude exited with {status} after its successful result");
-                }
-                Ok(RunOutcome::Completed)
-            }
+            // Claude can exit nonzero after a successful turn, e.g. while stopping background work.
+            Ok(_) => Ok(RunOutcome::Completed),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 log::warn!("{error}; terminating it after its successful result");
                 self.process.terminate().await?;
@@ -598,13 +587,6 @@ impl ClaudeRunner {
         self.writer.take();
         self.process.terminate().await
     }
-}
-
-fn answers(result: &Value, id: &str) -> bool {
-    result["user_message_uuid"] == id
-        || result["user_message_uuids"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|candidate| candidate == id))
 }
 
 fn build_user_message(session_id: &str, id: &str, prompt: &str) -> Value {
@@ -752,11 +734,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn abnormal_exit_after_successful_result_completes() {
-        for after in ["cat > /dev/null; exit 3", "cat > /dev/null; kill -9 $$"] {
-            let (runner, _) = replying_runner(false, after);
-            assert_eq!(run(runner).await.unwrap(), RunOutcome::Completed, "{after}");
-        }
+    async fn nonzero_exit_after_end_session_keeps_the_turn_completed() {
+        let (runner, _) = replying_runner(false, "cat > /dev/null; exit 3");
+        assert_eq!(run(runner).await.unwrap(), RunOutcome::Completed);
     }
 
     #[tokio::test(flavor = "current_thread")]

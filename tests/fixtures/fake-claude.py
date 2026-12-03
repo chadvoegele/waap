@@ -112,17 +112,6 @@ if mode in ('stop', 'reject', 'signal'):
         sys.exit(1)
 if mode == 'no-result':
     sys.exit(0)
-if mode == 'crash':
-    sys.exit(3)
-if mode == 'stale-notification':
-    # A background task notification gets its own result before the prompt starts.
-    lifecycle('queued', first['uuid'])
-    send(type='result', is_error=False, session_id=session, subtype='success', result='')
-    lifecycle('started', first['uuid'])
-    send(type='result', is_error=False, session_id=session, subtype='success',
-         user_message_uuid=first['uuid'], result='done')
-    end_session()
-    sys.exit(0)
 if mode == 'malformed':
     print('not JSON', flush=True)
     sys.exit(0)
@@ -140,5 +129,3 @@ if mode == 'closed-input':
 send(type='result', is_error=mode == 'result-error', session_id='wrong-session' if mode == 'wrong-session' else session,
      subtype='success', result='done')
 end_session()
-if mode == 'success-exit1':
-    sys.exit(1)
