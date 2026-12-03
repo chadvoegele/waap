@@ -90,7 +90,7 @@ pub(crate) enum AgentCommand {
     },
     #[command(
         about = "Start a turn or steer a running agent. Reads redirected stdin unless --text is supplied",
-        after_help = "Claude and Pi can resume completed or aborted agents with a saved session ID.\nClaude, Codex, and Pi support steering.\nClaude steering may interrupt the current model turn and continue in the same session."
+        after_help = "Claude and Pi can resume completed or aborted agents with a saved session ID.\nUse --resume-failed to continue a failed Claude agent's saved session.\nClaude, Codex, and Pi support steering.\nClaude steering may interrupt the current model turn and continue in the same session."
     )]
     Prompt {
         #[arg(long)]
@@ -102,6 +102,12 @@ pub(crate) enum AgentCommand {
             help = "How to deliver the prompt"
         )]
         delivery: Delivery,
+        #[arg(
+            long,
+            help = "Resume a failed Claude agent's saved session with this prompt",
+            long_help = "Resume a failed Claude agent's saved session with this prompt.\n\nUses the same agent and Claude session. The failed prompt is not replayed, and WAAP never starts a fresh session instead. Rejected for other statuses, other backends, steering, or agents without a valid saved session."
+        )]
+        resume_failed: bool,
         #[arg(long)]
         text: Option<String>,
     },

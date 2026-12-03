@@ -17,6 +17,7 @@ use super::process::{collapse_errors, AgentProcess, ExitExpectation};
 use super::{AgentRunOptions, ReasoningEffort};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const EXIT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct ClaudeBackend {
@@ -186,15 +187,14 @@ impl Steering {
     }
 
     fn matches_result(&self, event: &Value) -> bool {
-        event["user_message_uuid"] == self.id
-            || event["user_message_uuids"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| *id == self.id))
+        answers(event, &self.id)
     }
 }
 
 struct RunState {
     initial_id: String,
+    /// Claude reported lifecycle events for the prompt, so its results carry message IDs.
+    correlates: bool,
     active: bool,
     steering: Option<Steering>,
     interrupt: Option<Interrupt>,
@@ -210,6 +210,7 @@ impl RunState {
     fn new(initial_id: String) -> Self {
         Self {
             initial_id,
+            correlates: false,
             active: false,
             steering: None,
             interrupt: None,
@@ -219,8 +220,9 @@ impl RunState {
     fn observe_event(&mut self, session_id: &str, event: Value) -> io::Result<Option<Settlement>> {
         match event["type"].as_str() {
             Some("command_lifecycle") if event["session_id"] == session_id => {
-                if event["command_uuid"] == self.initial_id && event["state"] == "started" {
-                    self.active = true;
+                if event["command_uuid"] == self.initial_id {
+                    self.correlates = true;
+                    self.active |= event["state"] == "started";
                 }
                 if let Some(steering) = &mut self.steering {
                     steering.observe_lifecycle(&event, self.interrupt.is_some())?;
@@ -239,6 +241,13 @@ impl RunState {
         result: Value,
     ) -> io::Result<Option<Settlement>> {
         let Some(steering) = &mut self.steering else {
+            // A background task notification can produce its own successful
+            // result, e.g. before a resumed prompt starts. Never settle on it.
+            if self.correlates && result["is_error"] == false && !answers(&result, &self.initial_id)
+            {
+                log::debug!("ignoring a Claude result that does not answer the prompt");
+                return Ok(None);
+            }
             return Ok(Some(Settlement::Result(result)));
         };
         if steering.matches_result(&result) {
@@ -493,12 +502,36 @@ impl ClaudeRunner {
     /// shutdown deadline is terminated rather than failing the turn.
     async fn finish_success(&mut self) -> io::Result<RunOutcome> {
         let deadline = Instant::now() + self.shutdown_timeout;
+        let mut trace = ShutdownTrace::default();
         let shutdown = async {
-            self.request_end_session(deadline).await?;
-            self.close_and_wait_until(ExitExpectation::Normal, deadline)
-                .await
+            trace.request_id = self.request_end_session(deadline).await?;
+            self.writer.take();
+            let status = tokio::select! {
+                status = self.process.wait_for(ExitExpectation::Normal) => status?,
+                () = trace.read(&mut self.reader, &mut self.frame) => {
+                    self.process.wait_for(ExitExpectation::Normal).await?
+                }
+            };
+            // Claude can exit before WAAP reads its last records.
+            let _ = tokio::time::timeout(EXIT_GRACE, trace.read(&mut self.reader, &mut self.frame))
+                .await;
+            Ok(status)
         };
-        match shutdown.await {
+        let shutdown = tokio::time::timeout_at(deadline.into(), shutdown)
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Claude did not exit before the shutdown deadline",
+                ))
+            });
+        match shutdown {
+            Ok(status) if trace.explains_exit(status) => {
+                log::warn!(
+                    "Claude exited with {status} after acknowledging end_session and reporting only an interrupted background turn; keeping the successful result"
+                );
+                Ok(RunOutcome::Completed)
+            }
             Ok(status) => Ok(RunOutcome::from_exit_status(status)),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 log::warn!("{error}; terminating it after its successful result");
@@ -510,12 +543,14 @@ impl ClaudeRunner {
     }
 
     /// Claude exits on its own after this request; no acknowledgement is awaited.
-    async fn request_end_session(&mut self, deadline: Instant) -> io::Result<()> {
+    /// Returns the request ID, or `None` if Claude already closed its input.
+    async fn request_end_session(&mut self, deadline: Instant) -> io::Result<Option<String>> {
         let Some(writer) = self.writer.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
+        let id = Uuid::new_v4().to_string();
         let frame = json!({
-            "type": "control_request", "request_id": Uuid::new_v4().to_string(),
+            "type": "control_request", "request_id": id,
             "request": {"subtype": "end_session"},
         });
         let mut bytes = serde_json::to_vec(&frame)?;
@@ -530,8 +565,8 @@ impl ClaudeRunner {
                 "Claude did not accept the end_session request",
             )),
             // Claude may already have closed its input; still wait for its exit.
-            Ok(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            Ok(result) => result,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => Ok(None),
+            Ok(result) => result.map(|()| Some(id)),
         }
     }
 
@@ -552,15 +587,6 @@ impl ClaudeRunner {
     }
 
     async fn close_and_wait(&mut self, expectation: ExitExpectation) -> io::Result<ExitStatus> {
-        let deadline = Instant::now() + self.shutdown_timeout;
-        self.close_and_wait_until(expectation, deadline).await
-    }
-
-    async fn close_and_wait_until(
-        &mut self,
-        expectation: ExitExpectation,
-        deadline: Instant,
-    ) -> io::Result<ExitStatus> {
         self.writer.take();
         let mut sink = tokio::io::sink();
         let drain = async {
@@ -572,7 +598,7 @@ impl ClaudeRunner {
                 }
             }
         };
-        tokio::time::timeout_at(deadline.into(), drain)
+        tokio::time::timeout(self.shutdown_timeout, drain)
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -586,6 +612,79 @@ impl ClaudeRunner {
         self.writer.take();
         self.process.terminate().await
     }
+}
+
+/// What Claude reports after `end_session`, used to recognize one benign exit.
+///
+/// Observed with an active background Monitor: Claude acknowledges
+/// `end_session`, aborts the idle background-notification turn, reports that
+/// as an uncorrelated `error_during_execution` result, and exits with 1.
+#[derive(Default)]
+struct ShutdownTrace {
+    request_id: Option<String>,
+    acknowledged: bool,
+    interrupted_results: usize,
+    other_results: usize,
+    unreadable: bool,
+}
+
+impl ShutdownTrace {
+    async fn read(&mut self, reader: &mut BufReader<ChildStdout>, frame: &mut Vec<u8>) {
+        loop {
+            match read_record(reader, frame).await {
+                Ok(Some(event)) => self.observe(&event),
+                Ok(None) => return,
+                Err(_) => {
+                    self.unreadable = true;
+                    let _ = tokio::io::copy(reader, &mut tokio::io::sink()).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("control_response") => {
+                let response = &event["response"];
+                if self.request_id.is_some()
+                    && response["request_id"].as_str() == self.request_id.as_deref()
+                {
+                    self.acknowledged = response["subtype"] == "success";
+                }
+            }
+            Some("result") if self.acknowledged => {
+                let uncorrelated = event["user_message_uuid"].is_null()
+                    && event["user_message_uuids"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty);
+                if uncorrelated
+                    && event["is_error"] == true
+                    && event["subtype"] == "error_during_execution"
+                {
+                    self.interrupted_results += 1;
+                } else {
+                    self.other_results += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn explains_exit(&self, status: ExitStatus) -> bool {
+        status.code() == Some(1)
+            && self.acknowledged
+            && !self.unreadable
+            && self.interrupted_results > 0
+            && self.other_results == 0
+    }
+}
+
+fn answers(result: &Value, id: &str) -> bool {
+    result["user_message_uuid"] == id
+        || result["user_message_uuids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|candidate| candidate == id))
 }
 
 fn build_user_message(session_id: &str, id: &str, prompt: &str) -> Value {
@@ -758,5 +857,52 @@ mod tests {
         let error = runner.run(receiver).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         runner.cleanup().await.unwrap();
+    }
+
+    #[test]
+    fn shutdown_trace_explains_only_an_acknowledged_interrupted_background_turn() {
+        use std::os::unix::process::ExitStatusExt;
+        let ack = |id: &str, subtype: &str| json!({"type": "control_response", "response": {"request_id": id, "subtype": subtype}});
+        let interrupted =
+            json!({"type": "result", "is_error": true, "subtype": "error_during_execution"});
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let trace = |events: &[Value], request: Option<&str>| {
+            let mut trace = ShutdownTrace {
+                request_id: request.map(str::to_owned),
+                ..ShutdownTrace::default()
+            };
+            for event in events {
+                trace.observe(event);
+            }
+            trace
+        };
+        let expected = [ack("end", "success"), interrupted.clone()];
+        assert!(trace(&expected, Some("end")).explains_exit(exit(1)));
+        assert!(!trace(&expected, Some("end")).explains_exit(exit(2)));
+        assert!(!trace(&expected, None).explains_exit(exit(1)));
+        for events in [
+            vec![interrupted.clone()],
+            vec![ack("end", "success")],
+            vec![interrupted.clone(), ack("end", "success")],
+            vec![ack("other", "success"), interrupted.clone()],
+            vec![ack("end", "error"), interrupted.clone()],
+            vec![
+                ack("end", "success"),
+                interrupted.clone(),
+                json!({"type": "result", "is_error": true, "subtype": "error_during_execution", "user_message_uuids": ["prompt"]}),
+            ],
+            vec![
+                ack("end", "success"),
+                json!({"type": "result", "is_error": true, "subtype": "error_max_turns"}),
+            ],
+        ] {
+            assert!(
+                !trace(&events, Some("end")).explains_exit(exit(1)),
+                "{events:?}"
+            );
+        }
+        let mut unreadable = trace(&expected, Some("end"));
+        unreadable.unreadable = true;
+        assert!(!unreadable.explains_exit(exit(1)));
     }
 }

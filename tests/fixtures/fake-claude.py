@@ -31,15 +31,19 @@ def read_steer():
     return message['uuid']
 
 
+def record_end_session(frame):
+    assert frame['type'] == 'control_request' and frame['request_id']
+    assert frame['request'] == {'subtype': 'end_session'}
+    with Path('end_session.jsonl').open('a') as out:
+        print(json.dumps(frame), file=out)
+
+
 def end_session():
     # Record WAAP's end_session request, if any, then exit without acknowledging it.
     frames = [json.loads(line) for line in sys.stdin.read().splitlines()]
     assert len(frames) <= 1, frames
     for frame in frames:
-        assert frame['type'] == 'control_request' and frame['request_id']
-        assert frame['request'] == {'subtype': 'end_session'}
-        with Path('end_session.jsonl').open('a') as out:
-            print(json.dumps(frame), file=out)
+        record_end_session(frame)
 
 
 args = sys.argv[1:]
@@ -110,6 +114,34 @@ if mode in ('stop', 'reject', 'signal'):
         send(type='result', is_error=True, session_id=session, subtype='error_during_execution')
         assert sys.stdin.read() == ''
         sys.exit(1)
+if mode in ('success-exit1', 'monitor-exit1', 'monitor-exit1-unacknowledged'):
+    lifecycle('queued', first['uuid'])
+    lifecycle('started', first['uuid'])
+    send(type='result', is_error=False, session_id=session, subtype='success',
+         user_message_uuid=first['uuid'], result='done')
+    lifecycle('completed', first['uuid'])
+    if mode == 'success-exit1':
+        end_session()
+    else:
+        # Mirrors Claude with an active background monitor: end_session aborts
+        # the idle notification turn, which reports an uncorrelated error.
+        request = json.loads(sys.stdin.readline())
+        record_end_session(request)
+        if mode == 'monitor-exit1':
+            send(type='control_response', response={'request_id': request['request_id'], 'subtype': 'success'})
+        send(type='system', subtype='init', session_id=session)
+        send(type='result', is_error=True, session_id=session, subtype='error_during_execution')
+        assert sys.stdin.read() == ''
+    sys.exit(1)
+if mode == 'stale-notification':
+    # A stopped background task's notification gets its own result before the prompt starts.
+    lifecycle('queued', first['uuid'])
+    send(type='result', is_error=False, session_id=session, subtype='success', result='')
+    lifecycle('started', first['uuid'])
+    send(type='result', is_error=False, session_id=session, subtype='success',
+         user_message_uuid=first['uuid'], result='done')
+    end_session()
+    sys.exit(0)
 if mode == 'no-result':
     sys.exit(0)
 if mode == 'malformed':

@@ -9,7 +9,7 @@ use log::LevelFilter;
 use crate::agent::{
     create_agent, list_agents, load_agent_content, print_agent_content_report, print_agent_list,
     print_agent_stop_report, print_created_agent_report, prompt_agent, read_prompt,
-    stop_agents_with_systems, AgentRunOptions,
+    stop_agents_with_systems, AgentRunOptions, PromptRequest,
 };
 use crate::check::{check_waap, print_check_result};
 use crate::cli::{AgentCommand, Cli, Command, TicketCommand};
@@ -112,6 +112,7 @@ pub(crate) fn run() -> ExitCode {
             AgentCommand::Prompt {
                 agent_id,
                 delivery,
+                resume_failed,
                 text,
             } => {
                 let stdin = io::stdin();
@@ -124,9 +125,12 @@ pub(crate) fn run() -> ExitCode {
                     waap_root,
                     find_control_root(repository_root),
                     &cli.output_format,
-                    &agent_id,
-                    delivery,
-                    &text,
+                    PromptRequest {
+                        agent_id: &agent_id,
+                        delivery,
+                        resume_failed,
+                        text: &text,
+                    },
                 ) {
                     Ok(status) => status,
                     Err(error) => command_error("failed to prompt agent", error),

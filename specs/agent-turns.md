@@ -26,7 +26,7 @@ The [shared state directory](waap-state-worktree.md) and [execution directory](s
 
 - Queued follow-ups (`--delivery=queue`) and image input (`--image`); both are future scope.
 - Opening sessions during `agent new`, switching backends mid-session, or emulating resume by replaying history.
-- Changing WAAP state storage, recovering stale `running` records, or retrying `failed` agents in the initial release.
+- Changing WAAP state storage, recovering stale `running` records, or retrying `failed` agents in the initial release. Claude later added explicit recovery of `failed` agents.
 - Fixing pre-existing lifecycle ownership bugs as part of the prompt change.
 
 ## Specification
@@ -86,6 +86,7 @@ Each WAAP process that starts a run owns it until settlement. An explicit follow
 | `ready` | `prompt` takes the `start` path and claims the first turn. | `running` |
 | `completed` or `aborted` | `prompt` takes the `start` path and claims a follow-up with a saved session ID. | `running` |
 | `ready` | `agent stop --agent-id <id>` cancels the agent before its first turn. | `aborted` |
+| `failed` (Claude) | `prompt --resume-failed` claims a follow-up with a valid saved session ID. | `running` |
 | `running` | `prompt` takes the `steer` path and delivers to the active turn. | `running` (unchanged) |
 | `running` | The turn finishes successfully. | `completed` |
 | `running` | `agent stop` or an interrupt cancels the active turn before it completes normally. | `aborted` |
@@ -93,7 +94,7 @@ Each WAAP process that starts a run owns it until settlement. An explicit follow
 
 WAAP must claim `running` atomically under the shared state directory lock before starting backend work. Only one invocation may own a turn. Release the lock before backend work or waits on the live owner. Record changes use the existing atomic writes; these commands must not modify Git state or report commit hashes. The invocation that starts a turn stays attached through cleanup and persists the backend outcome. Stopping a `ready` agent leaves no session to resume. `agent stop` without an ID targets only `running` agents.
 
-Rejected commands do not change status; `failed` has no outgoing transition in this release. Only lifecycle commands may write the status and session ID.
+Rejected commands do not change status. `failed` has no other outgoing transition; see [Claude recovery](claude-agent-system.md#recovering-failed-agents). Only lifecycle commands may write the status and session ID.
 
 ### Execution directory
 

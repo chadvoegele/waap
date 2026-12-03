@@ -43,6 +43,12 @@ Omit `--delivery` to use the default, `asap`: start a turn if the agent can star
 waap agent prompt --agent-id "$agent_id" --text='Check keyboard navigation.'
 ```
 
+A `failed` agent rejects new prompts. For a Claude agent with a saved session, continue that session explicitly after checking why it failed. Only the new prompt is sent:
+
+```sh
+waap agent prompt --agent-id "$agent_id" --resume-failed --text='Check the previous result and continue.'
+```
+
 Stop the agent, or omit `--agent-id` to stop all running agents in this repository:
 
 ```sh
