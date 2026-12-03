@@ -163,6 +163,54 @@ struct Interrupt {
     deadline: Instant,
 }
 
+struct Steering {
+    id: String,
+    reply: CommandRequest,
+    started: bool,
+    start_deadline: Option<Instant>,
+}
+
+impl Steering {
+    fn deadline(&self) -> Option<Instant> {
+        if self.reply.has_reply_sender() {
+            Some(self.reply.deadline)
+        } else {
+            self.start_deadline
+        }
+    }
+
+    fn observe_lifecycle(&mut self, event: &Value, stopping: bool) -> io::Result<()> {
+        if event["command_uuid"] != self.id {
+            return Ok(());
+        }
+        match event["state"].as_str() {
+            Some("queued") => self.reply.respond(Ok(())),
+            Some("started" | "absorbed_mid_turn" | "completed") => {
+                self.started = true;
+                self.start_deadline = None;
+                self.reply.respond(Ok(()));
+            }
+            // cancel_queued can emit this before its interrupt acknowledgement.
+            Some("cancelled") if !stopping => {
+                self.reply.respond(Err(CommandError::Rejected {
+                    code: "backend_rejected",
+                    message: "Claude cancelled the steering message".into(),
+                }));
+                return Err(io::Error::other("Claude cancelled the steering message"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn matches_result(&self, event: &Value) -> bool {
+        event["user_message_uuid"] == self.id
+            || event["user_message_uuids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| *id == self.id))
+    }
+}
+
 impl ClaudeRunner {
     pub(super) async fn run(&mut self, mut receiver: Receiver<Command>) -> io::Result<RunOutcome> {
         // Do not send a prompt if stop already won before the control loop starts.
@@ -177,22 +225,29 @@ impl ClaudeRunner {
                         return Ok(RunOutcome::Aborted);
                     }
                 }
-                Command::Steer { mut request, .. } => reject_steering(&mut request),
+                Command::Steer { mut request, .. } => reject_inactive_steering(&mut request),
             },
             _ = std::future::ready(()) => {},
         }
-        let prompt = json!({
-            "type": "user", "uuid": Uuid::new_v4().to_string(), "session_id": self.session_id,
-            "parent_tool_use_id": null, "message": {"role": "user", "content": self.prompt},
-        });
-        self.send(prompt, Instant::now() + TIMEOUT).await?;
+        let initial_id = Uuid::new_v4().to_string();
+        self.send(
+            user_message(&self.session_id, &initial_id, &self.prompt, false),
+            Instant::now() + TIMEOUT,
+        )
+        .await?;
+        let mut active = false;
+        let mut steering: Option<Steering> = None;
         let mut interrupt: Option<Interrupt> = None;
         loop {
-            let deadline = interrupt.as_ref().map(|pending| pending.deadline);
+            let stop_deadline = interrupt.as_ref().map(|pending| pending.deadline);
+            let steer_deadline = steering.as_ref().and_then(Steering::deadline);
             tokio::select! {
                 biased;
-                _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
+                _ = sleep_until(stop_deadline) => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "Claude interrupt was not acknowledged"));
+                }
+                _ = sleep_until(steer_deadline), if interrupt.is_none() => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Claude did not acknowledge or start the steering message"));
                 }
                 event = read_record(&mut self.reader, &mut self.frame) => {
                     let Some(event) = event? else {
@@ -204,7 +259,27 @@ impl ClaudeRunner {
                             Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Claude exited without a result"))
                         };
                     };
+                    if event["type"] == "command_lifecycle" && event["session_id"] == self.session_id {
+                        if event["command_uuid"] == initial_id && event["state"] == "started" {
+                            active = true;
+                        }
+                        if let Some(steer) = &mut steering {
+                            steer.observe_lifecycle(&event, interrupt.is_some())?;
+                        }
+                    }
                     if event["type"] == "result" {
+                        if let Some(steer) = &mut steering {
+                            if steer.matches_result(&event) && event["session_id"] == self.session_id {
+                                steer.reply.respond(Ok(()));
+                            } else {
+                                // An interrupted or completed earlier turn can report its own result.
+                                // Keep the process attached until the newest submitted message settles.
+                                if !steer.started && steer.start_deadline.is_none() {
+                                    steer.start_deadline = Some(Instant::now() + TIMEOUT);
+                                }
+                                continue;
+                            }
+                        }
                         return self.finish(event).await;
                     }
                     if let Some(pending) = &mut interrupt {
@@ -234,7 +309,22 @@ impl ClaudeRunner {
                 _ = self.sigint.recv(), if interrupt.is_none() => interrupt = Some(self.interrupt(None).await?),
                 _ = self.sigterm.recv(), if interrupt.is_none() => interrupt = Some(self.interrupt(None).await?),
                 Some(command) = receiver.recv() => match command {
-                    Command::Steer { mut request, .. } => reject_steering(&mut request),
+                    Command::Steer { prompt, mut request } => {
+                        if expired(&mut request) {
+                            continue;
+                        }
+                        if !active {
+                            reject_inactive_steering(&mut request);
+                        } else if interrupt.is_some() || steering.as_ref().is_some_and(|s| s.reply.has_reply_sender()) {
+                            request.respond(Err(CommandError::Rejected {
+                                code: "busy", message: "Claude is awaiting a control acknowledgement".into(),
+                            }));
+                        } else {
+                            let id = Uuid::new_v4().to_string();
+                            self.send(user_message(&self.session_id, &id, &prompt, true), request.deadline).await?;
+                            steering = Some(Steering { id, reply: request, started: false, start_deadline: None });
+                        }
+                    }
                     Command::Stop(mut request) => {
                         if !expired(&mut request) {
                             if interrupt.is_some() {
@@ -346,8 +436,29 @@ impl ClaudeRunner {
     }
 }
 
-fn reject_steering(request: &mut CommandRequest) {
-    request.respond(Err(CommandError::not_implemented("claude", "steering")));
+fn user_message(session_id: &str, id: &str, prompt: &str, steer: bool) -> Value {
+    let mut message = json!({
+        "type": "user", "uuid": id, "session_id": session_id,
+        "parent_tool_use_id": null, "message": {"role": "user", "content": prompt},
+    });
+    if steer {
+        message["priority"] = json!("now");
+    }
+    message
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(time) => tokio::time::sleep_until(time.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn reject_inactive_steering(request: &mut CommandRequest) {
+    request.respond(Err(CommandError::Rejected {
+        code: "no_active_turn",
+        message: "Claude has not reported an active command; streaming steering requires command lifecycle events".into(),
+    }));
 }
 
 fn expired(request: &mut CommandRequest) -> bool {
@@ -356,7 +467,7 @@ fn expired(request: &mut CommandRequest) -> bool {
     }
     request.respond(Err(CommandError::Rejected {
         code: "timeout",
-        message: "Claude stop expired before dispatch".into(),
+        message: "Claude control request expired before dispatch".into(),
     }));
     true
 }

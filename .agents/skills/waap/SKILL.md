@@ -170,7 +170,7 @@ Send a prompt from a file:
 waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
-`--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Claude and Pi support follow-up turns on `completed` or `aborted` agents with a saved session ID. Claude does not support live steering; stop it and wait for `aborted` before sending a follow-up.
+`--delivery` defaults to `asap`: steer if `running`, otherwise attempt to start. Use `start` or `steer` to request only that action. Claude and Pi support follow-up turns on `completed` or `aborted` agents with a saved session ID. Claude steering may interrupt the current model turn and continue in the same session.
 
 - ACP: set `WAAP_ACP_COMMAND` on the first prompt (e.g. `pid-acp` or `agy acp`).
 - Claude:

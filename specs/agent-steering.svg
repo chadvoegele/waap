@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="850" viewBox="0 0 1180 850" role="img" aria-labelledby="title desc">
   <title id="title">Waap agent steering: Codex-first design</title>
-  <desc id="desc">The steer CLI reads unchanged agent metadata, rejects non-running agents, and sends backend-neutral NDJSON to a Unix socket owned by shared run orchestration. Shared orchestration handles one request at a time and invokes the active backend steering method; Claude and OpenCode return not implemented. The owner sends turn/steer on its existing Codex connection. Acceptance returns along the reverse path. Persistent metadata and transient control state are shown separately.</desc>
+  <desc id="desc">The steer CLI reads unchanged agent metadata, rejects non-running agents, and sends backend-neutral NDJSON to a Unix socket owned by shared run orchestration. Shared orchestration handles one request at a time and invokes the active backend steering method; OpenCode returns not implemented. The owner sends turn/steer on its existing Codex connection. Acceptance returns along the reverse path. Persistent metadata and transient control state are shown separately.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#334155"/></marker>
     <style>
@@ -34,7 +34,7 @@
   <text x="374" y="142" class="small">read</text>
 
   <rect x="825" y="105" width="325" height="125" rx="8" class="error"/>
-  <text x="840" y="135" class="label">4b. Claude / OpenCode backend</text>
+  <text x="840" y="135" class="label">4b. OpenCode backend</text>
   <text x="840" y="163">Implementation: steer(prompt)</text>
   <text x="840" y="188">Returns not implemented</text>
   <text x="840" y="213">Only rejected inside the backend</text>

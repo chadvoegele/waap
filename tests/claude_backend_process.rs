@@ -13,6 +13,7 @@ struct Fixture {
 }
 
 const ID: &str = "aa-claude";
+const STEERING: &str = "Redirect to 雪\n\n`$HOME` and quotes: '\n";
 const PROMPT: &str = "--literal  雪\n\n'quote' `$HOME` \n";
 
 impl Fixture {
@@ -89,12 +90,33 @@ impl Fixture {
                 .spawn()
                 .unwrap(),
         ));
+        self.wait_for("active");
+        run
+    }
+
+    fn wait_for(&self, name: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.root.path().join("active").exists() {
-            assert!(Instant::now() < deadline, "Claude did not become active");
+        while !self.root.path().join(name).exists() {
+            assert!(Instant::now() < deadline, "Claude did not create {name}");
             std::thread::sleep(Duration::from_millis(10));
         }
-        run
+    }
+
+    fn steer(&self, explicit: bool) -> Command {
+        let mut command = self.command();
+        command.args(["agent", "prompt", "--agent-id", ID, "--text", STEERING]);
+        if explicit {
+            command.arg("--delivery=steer");
+        }
+        command
+    }
+
+    fn steering_frames(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.path().join("steering.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     fn state(&self) -> Value {
@@ -201,7 +223,7 @@ fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
     let steer = fixture.prompt().arg("--delivery=steer").output().unwrap();
     assert!(!steer.status.success());
     assert!(String::from_utf8_lossy(&steer.stderr)
-        .contains("steering not implemented for backend claude"));
+        .contains("Claude has not reported an active command"));
     assert_eq!(fixture.state(), before);
     let stop = fixture.stop();
     assert!(
@@ -223,6 +245,89 @@ fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
     success(fixture.prompt().output().unwrap());
     assert_eq!(fixture.state()["status"], "completed");
     assert_eq!(fixture.input()[1]["args"][2], before["session_id"]);
+}
+
+#[test]
+fn steering_waits_for_correlated_acceptance_and_settles_on_the_latest_result() {
+    let fixture = Fixture::new();
+    let owner = fixture.active("steer-replace");
+    let before = fixture.state();
+    let mut steer = Running(Some(
+        fixture
+            .steer(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    fixture.wait_for("waiting-for-ack");
+    assert!(steer.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert_eq!(fixture.state(), before);
+    fs::write(fixture.root.path().join("acknowledge-steer"), "").unwrap();
+    let output = steer.finish();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Steering accepted"),
+        "{output:?}"
+    );
+    success(output);
+    assert_eq!(fixture.state(), before);
+
+    // Omitted delivery uses the same active-run path as explicit steering.
+    success(fixture.steer(false).output().unwrap());
+    let output = owner.finish();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""result":"steered""#), "{stdout}");
+    assert!(!stdout.contains("superseded"), "{stdout}");
+    success(output);
+    let after = fixture.state();
+    assert_eq!(after["status"], "completed");
+    assert_eq!(after["session_id"], before["session_id"]);
+    let steering = fixture.steering_frames();
+    assert_eq!(steering.len(), 2);
+    assert_ne!(steering[0]["uuid"], steering[1]["uuid"]);
+    for message in steering {
+        assert_eq!(message["message"]["content"], STEERING);
+        assert_eq!(message["session_id"], before["session_id"]);
+    }
+    assert!(!fixture.steer(true).output().unwrap().status.success());
+    assert_eq!(fixture.input().len(), 1, "must not start another process");
+}
+
+#[test]
+fn steering_can_share_a_result_with_the_original_prompt() {
+    let fixture = Fixture::new();
+    let owner = fixture.active("steer-fold");
+    success(fixture.steer(true).output().unwrap());
+    let output = owner.finish();
+    assert!(String::from_utf8_lossy(&output.stdout).contains(r#""result":"steered""#));
+    success(output);
+    assert_eq!(fixture.state()["status"], "completed");
+}
+
+#[test]
+fn steering_is_uncertain_if_the_child_exits_before_acknowledgement() {
+    let fixture = Fixture::new();
+    let owner = fixture.active("steer-eof");
+    let output = fixture.steer(true).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("acceptance is unknown"),
+        "{output:?}"
+    );
+    assert!(!owner.finish().status.success());
+    assert_eq!(fixture.state()["status"], "failed");
+    assert_eq!(fixture.steering_frames().len(), 1);
+    assert_eq!(fixture.input().len(), 1);
+}
+
+#[test]
+fn native_stop_still_settles_with_a_steering_message_queued() {
+    let fixture = Fixture::new();
+    let owner = fixture.active("steer-stop");
+    success(fixture.steer(true).output().unwrap());
+    success(fixture.stop());
+    success(owner.finish());
+    assert_eq!(fixture.state()["status"], "aborted");
 }
 
 #[test]

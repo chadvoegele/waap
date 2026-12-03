@@ -10,6 +10,27 @@ def send(**event):
     print(json.dumps(event), flush=True)
 
 
+def wait_for(path):
+    for _ in range(500):
+        if Path(path).exists():
+            return
+        time.sleep(0.01)
+    raise RuntimeError(f'test did not create {path}')
+
+
+def lifecycle(state, command_uuid):
+    send(type='command_lifecycle', state=state, command_uuid=command_uuid, session_id=session)
+
+
+def read_steer():
+    message = json.loads(sys.stdin.readline())
+    assert message['type'] == 'user' and message['priority'] == 'now'
+    assert message['session_id'] == session and message['message']['role'] == 'user'
+    with Path('steering.jsonl').open('a') as out:
+        print(json.dumps(message), file=out)
+    return message['uuid']
+
+
 args = sys.argv[1:]
 assert args[0] == '-p' and '--verbose' in args and 'CLAUDECODE' not in os.environ
 assert args[args.index('--input-format') + 1] == 'stream-json'
@@ -25,6 +46,39 @@ with Path('transcript.jsonl').open('a') as out:
 
 # Include the same event shapes as the CLI, but no provider or credentials.
 send(type='system', subtype='init', session_id=session)
+if mode.startswith('steer-'):
+    lifecycle('started', first['uuid'])
+    Path('active').touch()
+    steer = read_steer()
+    if mode == 'steer-eof':
+        sys.exit(0)
+    lifecycle('queued', 'unrelated')
+    if mode == 'steer-replace':
+        # Claude can finish the original turn before acknowledging the steering.
+        send(type='result', is_error=False, session_id=session, user_message_uuid=first['uuid'], result='superseded')
+        Path('waiting-for-ack').touch()
+        wait_for('acknowledge-steer')
+    lifecycle('queued', steer)
+    if mode == 'steer-fold':
+        send(type='result', is_error=False, session_id=session, user_message_uuids=[first['uuid'], steer], result='steered')
+    elif mode == 'steer-replace':
+        lifecycle('started', steer)
+        next_steer = read_steer()
+        lifecycle('queued', next_steer)
+        send(type='result', is_error=False, session_id=session, user_message_uuid=steer, result='superseded')
+        lifecycle('started', next_steer)
+        send(type='result', is_error=False, session_id=session, user_message_uuid=next_steer, result='steered')
+    else:
+        assert mode == 'steer-stop'
+        cmd = json.loads(sys.stdin.readline())
+        assert cmd['type'] == 'control_request'
+        assert cmd['request'] == {'subtype': 'interrupt', 'cancel_queued': True}
+        lifecycle('cancelled', steer)
+        send(type='control_response', response={'request_id': cmd['request_id'], 'subtype': 'success'})
+        assert sys.stdin.read() == ''
+        sys.exit(1)
+    assert sys.stdin.read() == ''
+    sys.exit(0)
 if mode in ('stop', 'reject', 'signal'):
     Path('active').touch()
     cmd = json.loads(sys.stdin.readline())
@@ -35,12 +89,7 @@ if mode in ('stop', 'reject', 'signal'):
     send(type='control_response', response={'request_id': 'unrelated', 'subtype': 'success'})
     if mode == 'reject':
         send(type='control_response', response={'request_id': cmd['request_id'], 'subtype': 'error'})
-        for _ in range(500):
-            if Path('release').exists():
-                break
-            time.sleep(0.01)
-        else:
-            raise RuntimeError('test did not release Claude')
+        wait_for('release')
     else:
         send(type='control_response', response={'request_id': cmd['request_id'], 'subtype': 'success'})
         send(type='result', is_error=True, session_id=session, subtype='error_during_execution')

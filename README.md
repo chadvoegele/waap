@@ -87,7 +87,7 @@ waap agent stop --agent-id aa-file-picker-implementer
 
 Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended.
 
-After a Claude or Pi turn ends, resume its saved session by sending another `waap agent prompt` with the same agent ID. Claude does not support live steering. To change course, stop it, wait for `aborted`, and then send a follow-up. See the [Claude Code backend](specs/claude-agent-system.md).
+After a Claude or Pi turn ends, resume its saved session by sending another `waap agent prompt` with the same agent ID. Claude steering may interrupt the current model turn and continue in the same session. See the [Claude Code backend](specs/claude-agent-system.md).
 
 ## `waap` Loop
 
