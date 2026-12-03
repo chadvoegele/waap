@@ -499,7 +499,8 @@ impl ClaudeRunner {
                 .await
         };
         match shutdown.await {
-            Ok(status) => Ok(RunOutcome::from_exit_status(status)),
+            // Claude can exit nonzero after a successful turn, e.g. while stopping background work.
+            Ok(_) => Ok(RunOutcome::Completed),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 log::warn!("{error}; terminating it after its successful result");
                 self.process.terminate().await?;
@@ -733,12 +734,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn nonzero_exit_after_end_session_fails_the_turn() {
+    async fn nonzero_exit_after_end_session_keeps_the_turn_completed() {
         let (runner, _) = replying_runner(false, "cat > /dev/null; exit 3");
-        assert_eq!(
-            run(runner).await.unwrap(),
-            RunOutcome::Failed(std::process::ExitCode::from(3))
-        );
+        assert_eq!(run(runner).await.unwrap(), RunOutcome::Completed);
     }
 
     #[tokio::test(flavor = "current_thread")]
