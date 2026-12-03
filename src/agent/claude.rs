@@ -184,10 +184,6 @@ impl Steering {
         }
         Ok(())
     }
-
-    fn matches_result(&self, event: &Value) -> bool {
-        answers(event, &self.id)
-    }
 }
 
 struct RunState {
@@ -249,7 +245,7 @@ impl RunState {
             }
             return Ok(Some(Settlement::Result(result)));
         };
-        if steering.matches_result(&result) {
+        if answers(&result, &steering.id) {
             if result["session_id"] != session_id {
                 return Err(io::Error::other(
                     "Claude result does not match the requested session",
