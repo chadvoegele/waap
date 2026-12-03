@@ -50,8 +50,11 @@ pub(crate) enum Command {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Delivery {
+    /// Start a turn; reject if the agent is running.
     Start,
+    /// Steer the running agent without starting an idle agent.
     Steer,
+    /// Steer if running; otherwise attempt to start.
     Asap,
 }
 
@@ -61,17 +64,32 @@ pub(crate) enum AgentCommand {
     New {
         #[arg(long)]
         name: Option<String>,
+        /// Backend to use for this agent.
         #[arg(long, value_enum, default_value = "pi")]
         system: AgentSystem,
-        #[arg(long, value_parser = parse_non_empty_model)]
+        /// Model override for Claude, Codex, or Pi.
+        #[arg(
+            long,
+            value_parser = parse_non_empty_model,
+            long_help = "Model override for Claude, Codex, or Pi. Takes precedence over CLAUDE_MODEL, CODEX_MODEL, or WAAP_PI_MODEL, respectively."
+        )]
         model: Option<String>,
-        #[arg(long, value_enum)]
+        /// Reasoning effort for Claude, Codex, or Pi.
+        #[arg(
+            long,
+            value_enum,
+            long_help = "Reasoning effort for Claude, Codex, or Pi.\n\nClaude: low, medium, high, xhigh, max.\nCodex: all listed values except off.\nPi: all listed values except none and ultra."
+        )]
         reasoning_effort: Option<ReasoningEffort>,
     },
-    /// Start a turn or steer an active turn. Reads redirected stdin unless --text is supplied.
+    /// Start a turn or steer a running agent. Reads redirected stdin unless --text is supplied.
+    #[command(
+        after_help = "Claude and Pi can resume completed or aborted agents with a saved session ID.\nClaude, Codex, and Pi support steering.\nClaude steering may interrupt the current model turn and continue in the same session."
+    )]
     Prompt {
         #[arg(long)]
         agent_id: String,
+        /// How to deliver the prompt.
         #[arg(long, value_enum, default_value = "asap")]
         delivery: Delivery,
         #[arg(long)]
@@ -148,6 +166,36 @@ mod tests {
     use crate::agent::{AgentStatus, AgentSystem, ReasoningEffort};
     use crate::cli::OutputFormat;
     use crate::ticket::TicketStatus;
+
+    #[test]
+    fn agent_help_explains_backend_options_and_prompt_delivery() {
+        let new_help = Cli::try_parse_from(["waap", "agent", "new", "--help"])
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "[default: pi]",
+            "[possible values: acp, opencode, claude, codex, pi]",
+            "Model override for Claude, Codex, or Pi",
+            "Claude: low, medium, high, xhigh, max.",
+            "Codex: all listed values except off.",
+            "Pi: all listed values except none and ultra.",
+        ] {
+            assert!(new_help.contains(detail), "{new_help}");
+        }
+
+        let prompt_help = Cli::try_parse_from(["waap", "agent", "prompt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "[default: asap]",
+            "Steer if running; otherwise attempt to start",
+            "Claude and Pi can resume completed or aborted agents",
+            "Claude, Codex, and Pi support steering",
+            "Claude steering may interrupt the current model turn",
+        ] {
+            assert!(prompt_help.contains(detail), "{prompt_help}");
+        }
+    }
 
     #[test]
     fn parses_init_command() {
