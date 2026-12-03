@@ -31,6 +31,17 @@ def read_steer():
     return message['uuid']
 
 
+def end_session():
+    # Record WAAP's end_session request, if any, then exit without acknowledging it.
+    frames = [json.loads(line) for line in sys.stdin.read().splitlines()]
+    assert len(frames) <= 1, frames
+    for frame in frames:
+        assert frame['type'] == 'control_request' and frame['request_id']
+        assert frame['request'] == {'subtype': 'end_session'}
+        with Path('end_session.jsonl').open('a') as out:
+            print(json.dumps(frame), file=out)
+
+
 args = sys.argv[1:]
 assert args[0] == '-p' and '--verbose' in args and 'CLAUDECODE' not in os.environ
 assert args[args.index('--input-format') + 1] == 'stream-json'
@@ -81,7 +92,7 @@ if mode.startswith('steer-'):
         send(type='control_response', response={'request_id': cmd['request_id'], 'subtype': 'success'})
         assert sys.stdin.read() == ''
         sys.exit(1)
-    assert sys.stdin.read() == ''
+    end_session()
     sys.exit(0)
 if mode in ('stop', 'reject', 'signal'):
     Path('active').touch()
@@ -109,6 +120,12 @@ if mode == 'linger':
     Path('linger.pid').write_text(str(os.getpid()))
     send(type='result', is_error=False, session_id=session, subtype='success', result='done')
     time.sleep(3600)
+if mode == 'closed-input':
+    # Close input before the result so WAAP's end_session write finds no reader.
+    os.close(0)
+    send(type='result', is_error=False, session_id=session, subtype='success', result='done')
+    time.sleep(0.2)
+    os._exit(0)
 send(type='result', is_error=mode == 'result-error', session_id='wrong-session' if mode == 'wrong-session' else session,
      subtype='success', result='done')
-assert sys.stdin.read() == ''
+end_session()

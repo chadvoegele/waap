@@ -26,7 +26,7 @@ Run, resume, steer, and stop Claude Code agents through WAAP.
 - Start Claude Code in the launch checkout using its headless stream-JSON protocol. Use `--session-id` with a new UUID for the first turn and `--resume` with the saved ID for later turns. Do not fall back to a new session. An aborted agent whose session was not saved by Claude may be unable to resume.
 - Prefer the stored `--model` over `CLAUDE_MODEL`. Pass stored `--reasoning-effort` as `--effort` unchanged; accept `low`, `medium`, `high`, `xhigh`, and `max`. Otherwise use Claude's configured defaults.
 - Send prompt text on stdin after the owner binds its control socket. Preserve a single native result JSON object on stdout, not the protocol trace. A successful process exit without a successful result must not mark the turn completed.
-- After a successful result, close stdin and wait up to 30 seconds for Claude to exit. If it does not, warn, then terminate and reap it; mark the turn completed only if that cleanup succeeds. An unsuccessful result keeps failing on timeout.
+- After a successful result, send a `control_request` with a unique `request_id` and `request.subtype` `end_session`, then close stdin. Do not await an acknowledgement; if Claude already closed its input, proceed. Writing the request, draining stdout, and waiting for exit share one 30-second deadline. If Claude has not exited by then, warn, then terminate and reap it; mark the turn completed only if that cleanup succeeds. A nonzero exit still fails the turn. After an unsuccessful result, only close stdin; a timeout still fails the turn.
 - Send stop to the live owner through the shared control socket. After submitting the prompt, confirm stop only on the matching native `interrupt` acknowledgement; send `cancel_queued: true`. A SIGINT or SIGTERM to the owner uses the same interrupt path. The owner cleans up the child and persists the final status; the stop CLI does not set `aborted`.
 
 ### Steering
@@ -39,6 +39,6 @@ Results that do not answer the most recent steering message must not settle the 
 
 ## Verification
 
-- With a fake Claude CLI, cover exact prompt and option forwarding, saved-session reuse, native stop acknowledgement and rejection, SIGTERM, failed or missing results, and a child that lingers after a successful result, then resumes the same session.
+- With a fake Claude CLI, cover exact prompt and option forwarding, saved-session reuse, native stop acknowledgement and rejection, SIGTERM, failed or missing results, the `end_session` request and exit without acknowledgement, already-closed input, and a child that lingers after a successful result, then resumes the same session.
 - Cover steering acceptance and uncertainty, superseded results, steering folded into a result, repeat steering through `asap`, and stop with queued input.
 - With an authenticated Claude Code CLI, verify an initial turn, a follow-up recalling a token from history, redirecting work with `--delivery=steer`, and stopping and resuming the same session.

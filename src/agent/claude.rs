@@ -489,10 +489,16 @@ impl ClaudeRunner {
         Ok(outcome)
     }
 
-    /// The turn already succeeded, so a child that lingers after stdin closes
-    /// is terminated rather than failing the turn.
+    /// The turn already succeeded, so a child that does not exit by the
+    /// shutdown deadline is terminated rather than failing the turn.
     async fn finish_success(&mut self) -> io::Result<RunOutcome> {
-        match self.close_and_wait(ExitExpectation::Normal).await {
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let shutdown = async {
+            self.request_end_session(deadline).await?;
+            self.close_and_wait_until(ExitExpectation::Normal, deadline)
+                .await
+        };
+        match shutdown.await {
             Ok(status) => Ok(RunOutcome::from_exit_status(status)),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 log::warn!("{error}; terminating it after its successful result");
@@ -500,6 +506,32 @@ impl ClaudeRunner {
                 Ok(RunOutcome::Completed)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Claude exits on its own after this request; no acknowledgement is awaited.
+    async fn request_end_session(&mut self, deadline: Instant) -> io::Result<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Ok(());
+        };
+        let frame = json!({
+            "type": "control_request", "request_id": Uuid::new_v4().to_string(),
+            "request": {"subtype": "end_session"},
+        });
+        let mut bytes = serde_json::to_vec(&frame)?;
+        bytes.push(b'\n');
+        let write = async {
+            writer.write_all(&bytes).await?;
+            writer.flush().await
+        };
+        match tokio::time::timeout_at(deadline.into(), write).await {
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Claude did not accept the end_session request",
+            )),
+            // Claude may already have closed its input; still wait for its exit.
+            Ok(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Ok(result) => result,
         }
     }
 
@@ -520,6 +552,15 @@ impl ClaudeRunner {
     }
 
     async fn close_and_wait(&mut self, expectation: ExitExpectation) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + self.shutdown_timeout;
+        self.close_and_wait_until(expectation, deadline).await
+    }
+
+    async fn close_and_wait_until(
+        &mut self,
+        expectation: ExitExpectation,
+        deadline: Instant,
+    ) -> io::Result<ExitStatus> {
         self.writer.take();
         let mut sink = tokio::io::sink();
         let drain = async {
@@ -531,12 +572,12 @@ impl ClaudeRunner {
                 }
             }
         };
-        tokio::time::timeout(self.shutdown_timeout, drain)
+        tokio::time::timeout_at(deadline.into(), drain)
             .await
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Claude did not exit after stdin closed",
+                    "Claude did not exit before the shutdown deadline",
                 )
             })?
     }
@@ -620,16 +661,14 @@ mod tests {
 
     const SESSION: &str = "00000000-0000-4000-8000-000000000000";
 
-    /// Starts a child that emits a result for the first prompt and then
-    /// ignores stdin EOF.
-    fn lingering_runner(is_error: bool) -> (ClaudeRunner, u32) {
-        let result = json!({"type": "result", "is_error": is_error, "session_id": SESSION});
+    fn result(is_error: bool) -> String {
+        json!({"type": "result", "is_error": is_error, "session_id": SESSION}).to_string()
+    }
+
+    fn runner(script: &str, timeout: Duration) -> (ClaudeRunner, u32) {
         let mut command = ProcessCommand::new("sh");
         command
-            .args([
-                "-c",
-                &format!("read -r _; echo '{result}'; exec sleep 3600"),
-            ])
+            .args(["-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let mut process = AgentProcess::spawn(&mut command).unwrap();
@@ -645,9 +684,61 @@ mod tests {
             prompt: "prompt".into(),
             sigterm: signal(SignalKind::terminate()).unwrap(),
             sigint: signal(SignalKind::interrupt()).unwrap(),
-            shutdown_timeout: Duration::from_millis(200),
+            shutdown_timeout: timeout,
         };
         (runner, pid)
+    }
+
+    /// Reads the prompt, emits a result, then runs `after`.
+    fn replying_runner(is_error: bool, after: &str) -> (ClaudeRunner, u32) {
+        let script = format!("read -r _; echo '{}'; {after}", result(is_error));
+        runner(&script, Duration::from_secs(30))
+    }
+
+    /// The child ignores end_session and stdin EOF.
+    fn lingering_runner(is_error: bool) -> (ClaudeRunner, u32) {
+        let script = format!("read -r _; echo '{}'; exec sleep 3600", result(is_error));
+        runner(&script, Duration::from_millis(200))
+    }
+
+    async fn run(mut runner: ClaudeRunner) -> io::Result<RunOutcome> {
+        let (_sender, receiver) = mpsc::channel(1);
+        let outcome = runner.run(receiver).await;
+        runner.cleanup().await.unwrap();
+        outcome
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn successful_result_requests_end_session_and_exits_without_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("input");
+        // Exit only after reading end_session and stdin EOF, without replying.
+        let after = format!("cat > '{}'", log.display());
+        let (runner, _) = replying_runner(false, &after);
+        let started = Instant::now();
+        assert_eq!(run(runner).await.unwrap(), RunOutcome::Completed);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let frame: Value = serde_json::from_str(&std::fs::read_to_string(log).unwrap()).unwrap();
+        assert_eq!(frame["type"], "control_request");
+        assert_eq!(frame["request"], json!({"subtype": "end_session"}));
+        Uuid::parse_str(frame["request_id"].as_str().unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn end_session_tolerates_already_closed_input() {
+        // Close stdin before the result so the write finds no reader.
+        let script = format!("read -r _; exec 0<&-; echo '{}'; sleep 0.2", result(false));
+        let (runner, _) = runner(&script, Duration::from_secs(30));
+        assert_eq!(run(runner).await.unwrap(), RunOutcome::Completed);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn nonzero_exit_after_end_session_fails_the_turn() {
+        let (runner, _) = replying_runner(false, "cat > /dev/null; exit 3");
+        assert_eq!(
+            run(runner).await.unwrap(),
+            RunOutcome::Failed(std::process::ExitCode::from(3))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
