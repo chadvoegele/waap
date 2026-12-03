@@ -59,7 +59,11 @@ if mode.startswith('steer-'):
         Path('waiting-for-ack').touch()
         wait_for('acknowledge-steer')
     lifecycle('queued', steer)
-    if mode == 'steer-fold':
+    if mode == 'steer-missing-result-id':
+        send(type='result', is_error=False, session_id=session, result='uncorrelated')
+    elif mode == 'steer-wrong-result-session':
+        send(type='result', is_error=False, session_id='wrong-session', user_message_uuid=steer, result='wrong session')
+    elif mode == 'steer-fold':
         send(type='result', is_error=False, session_id=session, user_message_uuids=[first['uuid'], steer], result='steered')
     elif mode == 'steer-replace':
         lifecycle('started', steer)

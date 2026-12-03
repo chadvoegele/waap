@@ -4,6 +4,12 @@ use std::path::Path;
 use std::process::ExitStatus;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+#[derive(Clone, Copy)]
+pub(super) enum ExitExpectation {
+    Normal,
+    Interrupted,
+}
+
 pub(super) struct AgentProcess {
     child: Child,
     program: OsString,
@@ -43,8 +49,19 @@ impl AgentProcess {
             .ok_or_else(|| io::Error::other("agent process stdout is unavailable"))
     }
     pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.wait_for(ExitExpectation::Normal).await
+    }
+
+    pub(super) async fn wait_for(
+        &mut self,
+        expectation: ExitExpectation,
+    ) -> io::Result<ExitStatus> {
         let status = self.child.wait().await?;
-        self.record_exit(status, false);
+        let context = match expectation {
+            ExitExpectation::Normal => None,
+            ExitExpectation::Interrupted => Some("WAAP requested interruption"),
+        };
+        self.record_exit(status, context);
         Ok(status)
     }
 
@@ -53,30 +70,26 @@ impl AgentProcess {
             return Ok(());
         }
         if let Some(status) = self.child.try_wait()? {
-            self.record_exit(status, false);
+            self.record_exit(status, None);
         } else {
             self.child.start_kill()?;
             let status = self.child.wait().await?;
-            self.record_exit(status, true);
+            self.record_exit(status, Some("WAAP requested termination during cleanup"));
         }
         Ok(())
     }
 
-    fn record_exit(&mut self, status: ExitStatus, cleanup_requested: bool) {
+    fn record_exit(&mut self, status: ExitStatus, expected_reason: Option<&str>) {
         if self.reaped {
             return;
         }
         self.reaped = true;
-        let level = if status.success() || cleanup_requested {
+        let level = if status.success() || expected_reason.is_some() {
             log::Level::Debug
         } else {
             log::Level::Error
         };
-        let context = if cleanup_requested {
-            " (WAAP requested termination during cleanup)"
-        } else {
-            ""
-        };
+        let context = expected_reason.map_or_else(String::new, |reason| format!(" ({reason})"));
         log::log!(
             level,
             "agent process {:?} (pid {:?}) exited with {status}{context}",

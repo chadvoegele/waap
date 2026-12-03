@@ -7,11 +7,8 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc::Receiver;
 
-use super::backend::{
-    AbortContext, AbortOutcome, AgentSessionRun, RunOutcome, Runner, StartContext,
-};
+use super::backend::{AgentSessionRun, RunOutcome, Runner, StartContext};
 use super::commands::Command;
-use super::control::{client::ControlClient, SocketPath};
 use super::process::AgentProcess;
 use super::AgentRunOptions;
 use config::{build_pi_command, PiRunConfig};
@@ -37,20 +34,6 @@ impl PiBackend {
         Ok(Self {
             config: PiRunConfig::load_from_env(options)?,
         })
-    }
-
-    pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
-        let root = context
-            .control_root
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
-        let path = SocketPath::for_agent(root, context.agent_id)?;
-        async { ControlClient::connect(path.as_path()).await?.stop().await }
-            .await
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("agent {}: {error}", context.agent_id))
-            })?;
-        Ok(AbortOutcome::StopAccepted)
     }
 
     pub(super) async fn start(

@@ -27,6 +27,7 @@ Run, resume, steer, and stop Claude Code agents through WAAP.
 - Prefer the stored `--model` over `CLAUDE_MODEL`. Pass stored `--reasoning-effort` as `--effort` unchanged; accept `low`, `medium`, `high`, `xhigh`, and `max`. Otherwise use Claude's configured defaults.
 - Send prompt text on stdin after the owner binds its control socket. Preserve a single native result JSON object on stdout, not the protocol trace. A successful process exit without a successful result must not mark the turn completed.
 - Send stop to the live owner through the shared control socket. After submitting the prompt, confirm stop only on the matching native `interrupt` acknowledgement; send `cancel_queued: true`. A SIGINT or SIGTERM to the owner uses the same interrupt path. The owner cleans up the child and persists the final status; the stop CLI does not set `aborted`.
+
 ### Steering
 
 Use `--delivery=steer` or the active-run path of `asap`. Send a UUID-tagged user message with `priority: "now"` over the live owner's existing Claude stream. Claude may fold the message into the current model turn or interrupt that turn and continue in another one. Both stay in the same WAAP run and Claude session.

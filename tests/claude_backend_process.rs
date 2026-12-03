@@ -28,9 +28,9 @@ impl Fixture {
         fs::write(&script, include_str!("fixtures/fake-claude.py")).unwrap();
         fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
         let fixture = Self { root, runtime };
-        success(fixture.command().arg("init").output().unwrap());
-        success(
-            fixture
+        assert_success(&fixture.command().arg("init").output().unwrap());
+        assert_success(
+            &fixture
                 .command()
                 .args([
                     "agent",
@@ -57,6 +57,7 @@ impl Fixture {
             .current_dir(self.root.path())
             .env("XDG_RUNTIME_DIR", self.runtime.path())
             .env("CLAUDECODE", "1")
+            .env("WAAP_LOG_LEVEL", "error")
             .env("CLAUDE_MODEL", "different-from-record")
             .env("FAKE_CLAUDE_MODE", "complete")
             .env(
@@ -112,11 +113,7 @@ impl Fixture {
     }
 
     fn steering_frames(&self) -> Vec<Value> {
-        fs::read_to_string(self.root.path().join("steering.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        self.read_frames("steering.jsonl")
     }
 
     fn state(&self) -> Value {
@@ -125,12 +122,16 @@ impl Fixture {
             .args(["--output-format", "json", "agent", "get", "--agent-id", ID])
             .output()
             .unwrap();
-        success(output.clone());
+        assert_success(&output);
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["metadata"].clone()
     }
 
     fn input(&self) -> Vec<Value> {
-        fs::read_to_string(self.root.path().join("transcript.jsonl"))
+        self.read_frames("transcript.jsonl")
+    }
+
+    fn read_frames(&self, filename: &str) -> Vec<Value> {
+        fs::read_to_string(self.root.path().join(filename))
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -165,7 +166,7 @@ impl Drop for Running {
     }
 }
 
-fn success(output: Output) {
+fn assert_success(output: &Output) {
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -181,9 +182,9 @@ fn claude_starts_and_reloads_the_same_session_with_stored_options() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(r#""result":"done""#), "{stdout}");
     assert!(!stdout.contains(r#""type":"system""#), "{stdout}");
-    success(output);
+    assert_success(&output);
     let first = fixture.state();
-    success(fixture.prompt().output().unwrap());
+    assert_success(&fixture.prompt().output().unwrap());
     let second = fixture.state();
     assert_eq!(first["status"], "completed");
     assert_eq!(second, first);
@@ -230,8 +231,8 @@ fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
         String::from_utf8_lossy(&stop.stdout).contains("Stop accepted"),
         "{stop:?}"
     );
-    success(stop);
-    success(run.finish());
+    assert_success(&stop);
+    assert_success(&run.finish());
     let after = fixture.state();
     assert_eq!(after["status"], "aborted");
     assert_eq!(after["session_id"], before["session_id"]);
@@ -242,7 +243,7 @@ fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
             .count(),
         1
     );
-    success(fixture.prompt().output().unwrap());
+    assert_success(&fixture.prompt().output().unwrap());
     assert_eq!(fixture.state()["status"], "completed");
     assert_eq!(fixture.input()[1]["args"][2], before["session_id"]);
 }
@@ -269,16 +270,16 @@ fn steering_waits_for_correlated_acceptance_and_settles_on_the_latest_result() {
         String::from_utf8_lossy(&output.stdout).contains("Steering accepted"),
         "{output:?}"
     );
-    success(output);
+    assert_success(&output);
     assert_eq!(fixture.state(), before);
 
     // Omitted delivery uses the same active-run path as explicit steering.
-    success(fixture.steer(false).output().unwrap());
+    assert_success(&fixture.steer(false).output().unwrap());
     let output = owner.finish();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(r#""result":"steered""#), "{stdout}");
     assert!(!stdout.contains("superseded"), "{stdout}");
-    success(output);
+    assert_success(&output);
     let after = fixture.state();
     assert_eq!(after["status"], "completed");
     assert_eq!(after["session_id"], before["session_id"]);
@@ -297,10 +298,10 @@ fn steering_waits_for_correlated_acceptance_and_settles_on_the_latest_result() {
 fn steering_can_share_a_result_with_the_original_prompt() {
     let fixture = Fixture::new();
     let owner = fixture.active("steer-fold");
-    success(fixture.steer(true).output().unwrap());
+    assert_success(&fixture.steer(true).output().unwrap());
     let output = owner.finish();
     assert!(String::from_utf8_lossy(&output.stdout).contains(r#""result":"steered""#));
-    success(output);
+    assert_success(&output);
     assert_eq!(fixture.state()["status"], "completed");
 }
 
@@ -321,12 +322,39 @@ fn steering_is_uncertain_if_the_child_exits_before_acknowledgement() {
 }
 
 #[test]
+fn steering_results_require_correlation_and_the_same_session() {
+    for (mode, diagnostic) in [
+        (
+            "steer-missing-result-id",
+            "Claude result is missing user message IDs",
+        ),
+        (
+            "steer-wrong-result-session",
+            "Claude result does not match the requested session",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let owner = fixture.active(mode);
+        assert_success(&fixture.steer(true).output().unwrap());
+        let output = owner.finish();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+        assert_eq!(fixture.state()["status"], "failed");
+    }
+}
+
+#[test]
 fn native_stop_still_settles_with_a_steering_message_queued() {
     let fixture = Fixture::new();
     let owner = fixture.active("steer-stop");
-    success(fixture.steer(true).output().unwrap());
-    success(fixture.stop());
-    success(owner.finish());
+    assert_success(&fixture.steer(true).output().unwrap());
+    assert_success(&fixture.stop());
+    let output = owner.finish();
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_success(&output);
     assert_eq!(fixture.state()["status"], "aborted");
 }
 
@@ -339,7 +367,7 @@ fn rejected_interrupt_does_not_settle_the_owner() {
     assert!(String::from_utf8_lossy(&stop.stderr).contains("Claude rejected the interrupt"));
     assert_eq!(fixture.state()["status"], "running");
     fs::write(fixture.root.path().join("release"), "").unwrap();
-    success(run.finish());
+    assert_success(&run.finish());
     assert_eq!(fixture.state()["status"], "completed");
 }
 
@@ -349,7 +377,7 @@ fn sigterm_uses_native_interrupt() {
     let run = fixture.active("signal");
     let pid = run.0.as_ref().unwrap().id() as i32;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    success(run.finish());
+    assert_success(&run.finish());
     assert_eq!(fixture.state()["status"], "aborted");
 }
 
