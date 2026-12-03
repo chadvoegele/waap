@@ -259,6 +259,22 @@ fn successful_result_completes_when_claude_lingers_after_stdin_closes() {
 }
 
 #[test]
+fn stale_success_does_not_settle_a_queued_prompt() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .prompt()
+        .env("FAKE_CLAUDE_MODE", "stale-answer")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches(r#""type":"result""#).count(), 1, "{stdout}");
+    assert!(stdout.contains(r#""result":"done""#), "{stdout}");
+    assert_eq!(fixture.state()["status"], "completed");
+    assert_eq!(fixture.read_frames("end_session.jsonl").len(), 1);
+}
+
+#[test]
 fn live_stop_uses_native_interrupt_then_owner_settles_and_can_resume() {
     let fixture = Fixture::new();
     let run = fixture.active("stop");
@@ -428,6 +444,7 @@ fn unsuccessful_missing_and_malformed_results_fail_the_turn() {
     for (mode, diagnostic) in [
         ("result-error", "Claude reported an unsuccessful result"),
         ("no-result", "Claude exited without a result"),
+        ("stale-only", "Claude exited without a result"),
         ("malformed", "Claude sent invalid JSONL"),
         (
             "wrong-session",
