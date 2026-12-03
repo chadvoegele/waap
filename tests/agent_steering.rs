@@ -283,9 +283,9 @@ fn validation_rejects_unknown_agents_nonrunning_statuses_and_blank_prompts_befor
 
 #[test]
 fn run_logs_unhealthy_local_agent_exit_by_default() {
-    for (script, expected) in [
-        ("exit 7", "exit status: 7"),
-        ("kill -TERM $$", "signal: 15"),
+    for (script, expected, exit_code) in [
+        ("exit 7", "exit status: 7", 7),
+        ("kill -TERM $$", "signal: 15", 1),
     ] {
         let fixture = Fixture::new();
         fixture.record("ready", Some("claude"));
@@ -299,6 +299,10 @@ fn run_logs_unhealthy_local_agent_exit_by_default() {
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
+        // This prompt exceeds the child pipe's buffer. The fake Claude
+        // never reads it, so the initial write must fail with a broken pipe.
+        let prompt = bin.path().join("prompt");
+        fs::write(&prompt, vec![b'x'; 1024 * 1024]).unwrap();
         let output = fixture
             .command()
             .env("PATH", path)
@@ -309,12 +313,11 @@ fn run_logs_unhealthy_local_agent_exit_by_default() {
                 "--delivery=start",
                 "--agent-id",
                 "aa-test",
-                "--text",
-                TASK,
             ])
+            .stdin(fs::File::open(prompt).unwrap())
             .output()
             .unwrap();
-        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let line = stderr
             .lines()

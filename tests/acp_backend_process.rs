@@ -259,7 +259,7 @@ fn registration_and_invalid_commands_do_not_launch_or_claim() {
             .args(["agent", "new", "--system=acp", "--model=example"])
             .output()
             .unwrap(),
-        "only supported with --system codex or pi",
+        "only supported with --system claude, codex, or pi",
     );
     assert_rejected(
         project
@@ -267,7 +267,7 @@ fn registration_and_invalid_commands_do_not_launch_or_claim() {
             .args(["agent", "new", "--system=acp", "--reasoning-effort=high"])
             .output()
             .unwrap(),
-        "only supported with --system codex or pi",
+        "only supported with --system claude, codex, or pi",
     );
 
     let before = fs::read(project.record()).unwrap();

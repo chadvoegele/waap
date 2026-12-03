@@ -65,7 +65,7 @@ impl AgentSessionRun {
 
 pub(super) enum Runner {
     Acp(Box<AcpRunner>),
-    Claude(super::claude::ClaudeRunner),
+    Claude(Box<super::claude::ClaudeRunner>),
     Codex(Box<super::codex::CodexRunner>),
     Opencode(super::opencode::OpencodeRunner),
     Pi(Box<super::pi::PiRunner>),
@@ -113,6 +113,24 @@ pub(super) struct AbortContext<'a> {
     pub(super) control_root: &'a io::Result<crate::root::ControlRoot>,
 }
 
+impl AbortContext<'_> {
+    async fn stop_live_owner(self) -> io::Result<AbortOutcome> {
+        use super::control::{client::ControlClient, SocketPath};
+
+        let root = self
+            .control_root
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+        let path = SocketPath::for_agent(root, self.agent_id)?;
+        async { ControlClient::connect(path.as_path()).await?.stop().await }
+            .await
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("agent {}: {error}", self.agent_id))
+            })?;
+        Ok(AbortOutcome::StopAccepted)
+    }
+}
+
 impl AgentSystem {
     pub(super) fn validate_delivery(
         &self,
@@ -127,7 +145,7 @@ impl AgentSystem {
     }
 
     pub(super) fn supports_resume(&self) -> bool {
-        matches!(self, Self::Pi)
+        matches!(self, Self::Pi | Self::Claude)
     }
 }
 
@@ -149,7 +167,7 @@ impl Backend {
     ) -> io::Result<AgentSessionRun> {
         match self {
             Self::Acp(b) => b.start(context, receiver).await,
-            Self::Claude(b) => b.start(context, receiver).await,
+            Self::Claude(b) => b.start(context, session_id, receiver).await,
             Self::Codex(b) => b.start(context, receiver).await,
             Self::Opencode(b) => b.start(context, receiver).await,
             Self::Pi(b) => b.start(context, session_id, receiver).await,
@@ -160,10 +178,8 @@ impl Backend {
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         match self {
             Self::Acp(_) => Err(acp::active_stop_unsupported()),
-            Self::Claude(b) => b.abort(context).await,
-            Self::Codex(b) => b.abort(context).await,
+            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => context.stop_live_owner().await,
             Self::Opencode(b) => b.abort(context).await,
-            Self::Pi(b) => b.abort(context).await,
             #[cfg(test)]
             Self::Fake(b) => b.abort(context).await,
         }

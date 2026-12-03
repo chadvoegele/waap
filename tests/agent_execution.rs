@@ -784,11 +784,10 @@ fn completion_during_native_submission_reports_uncertainty_without_retry() {
 }
 
 #[test]
-fn stop_all_routes_mixed_backends_and_preserves_ready_agents() {
+fn stop_all_reports_stale_claude_without_repairing_state() {
     let mut run = SteeringRun::start("steering-lifecycle");
     let root = run.repo.path();
     let state = root.join(".state");
-    fs::write(root.join("bin/pkill"), "#!/bin/sh\n[ \"$1\" = -TERM ] && [ \"$2\" = -f ] && [ \"$3\" = ses_claude ] || exit 99\ntouch \"$(dirname \"$0\")/../claude-stopped\"\n").unwrap();
     for (id, status, system) in [
         ("aa-000legacy", "running", "claude"),
         ("aa-ready", "ready", "codex"),
@@ -802,23 +801,29 @@ fn stop_all_routes_mixed_backends_and_preserves_ready_agents() {
         "status = \"running\"",
         "status = \"running\"\nsession_id = \"ses_claude\"",
     );
-    fs::write(legacy, contents).unwrap();
+    fs::write(&legacy, contents).unwrap();
+    let output = waap_command(root, run.mode, run.runtime.path())
+        .args(["--output-format", "json", "agent", "stop"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("aa-000legacy"));
+    assert!(
+        fs::read_to_string(state.join("agents/aa-000legacy/agent.md"))
+            .unwrap()
+            .contains("status = \"running\"")
+    );
+    assert!(fs::read_to_string(state.join("agents/aa-ready/agent.md"))
+        .unwrap()
+        .contains("status = \"ready\""));
+    fs::remove_dir_all(legacy.parent().unwrap()).unwrap();
     let output = waap_command(root, run.mode, run.runtime.path())
         .args(["--output-format", "json", "agent", "stop"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["stopped_agents"].as_array().unwrap().len(), 2);
-    assert!(
-        fs::read_to_string(state.join("agents/aa-000legacy/agent.md"))
-            .unwrap()
-            .contains("status = \"aborted\"")
-    );
-    assert!(fs::read_to_string(state.join("agents/aa-ready/agent.md"))
-        .unwrap()
-        .contains("status = \"ready\""));
-    assert!(root.join("claude-stopped").exists());
+    assert_eq!(report["stopped_agents"].as_array().unwrap().len(), 1);
     run.finish("aborted", true);
     let interrupts: Vec<_> = run
         .requests()

@@ -1,7 +1,7 @@
 +++
 status = "draft"
 created = 2026-10-20
-last_update = 2026-11-28
+last_update = 2026-12-03
 +++
 
 # Agent steering
@@ -10,8 +10,8 @@ The [execution directory specification](spec.md#execution-directory) supersedes 
 
 ## Purpose
 
-Let users redirect a running waap agent without stopping or restarting it.
-Codex and Pi support native steering; Claude and OpenCode explicitly reject it.
+Let users redirect a running WAAP agent without restarting its owner.
+Codex and Pi steer the current backend turn. [Claude](claude-agent-system.md#steering) uses streaming input that may replace the model turn. OpenCode rejects steering.
 
 ## Context
 
@@ -31,9 +31,9 @@ which retains ownership of the Codex thread, active turn, and protocol stream.
 
 ## Non-goals
 
-- Starting, resuming, restarting, or stopping an agent.
+- Starting an idle agent, replacing the live WAAP owner, or stopping an agent.
 - Editing agent instructions or ticket content.
-- Steering Claude or OpenCode in this PR; support may follow in future PRs.
+- Implementing steering for OpenCode.
 - Broadcasting, durable message queues, or automatic delivery retries.
 - Repairing stale lifecycle metadata or guaranteeing that an agent follows a prompt.
 
@@ -59,7 +59,7 @@ than triggering lifecycle repair.
 
 The CLI and shared orchestration must support steering without backend-specific
 rejections. The live run must dispatch to its active backend run interface's
-steering method. Claude and OpenCode return
+steering method. OpenCode returns
 an unsupported error, surfaced as a nonzero CLI exit code with:
 
 ```text
@@ -118,8 +118,8 @@ rejected definitively because that submission was not enqueued.
 ### Control socket and lifecycle
 
 The turn owner must open a Unix-domain stream socket for
-all backends. Claude and OpenCode requests reach their backend steering methods,
-which return the not-implemented error; higher layers must not special-case them.
+all backends. OpenCode requests reach its steering method, which returns the
+not-implemented error; higher layers must not special-case it.
 
 Define `waap_runtime_dir = $XDG_RUNTIME_DIR/waap`. The socket path is:
 
@@ -154,7 +154,7 @@ requests before accepting them and must be closed and removed on normal run exit
 A crash may leave a socket file; connecting to that stale endpoint must fail
 clearly, without state repair or automatic reconnection.
 
-Agents are one-shot. The socket identifies the repository and agent; no run ID,
+The socket identifies the repository and agent; no run ID,
 backend session ID, handshake, or capability negotiation is required on the wire.
 Each CLI call connects once and must not reconnect automatically.
 
@@ -240,7 +240,7 @@ The following are logical interface contracts, not mandated Rust type names:
 | --- | --- | --- |
 | CLI / shared steer orchestration | Agent ID, prompt | Validate record, resolve socket, send request |
 | Shared run control server | Version, request ID, method, prompt | Parse, validate, invoke backend, respond |
-| Active backend run interface: `steer(prompt)` | Unchanged prompt | Accepted or descriptive error; Claude/OpenCode return not implemented |
+| Active backend run interface: `steer(prompt)` | Unchanged prompt | Accepted or descriptive error; OpenCode returns not implemented |
 | Local run control response | Request ID, acceptance, optional error | Correlated result or acceptance unknown |
 | Codex app-server request | `turn/steer { threadId, expectedTurnId, input: [{ type: "text", text: prompt }] }` | Protocol acknowledgement or error |
 
@@ -277,8 +277,7 @@ prompt-free stop operation and waits for clear-queue/abort acknowledgement.
 - CLI tests: required flags, whitespace-only rejection, exact preservation of
   nonempty text, and human/JSON success output.
 - Orchestration tests: unknown agent, every non-running status, active backend
-  dispatch, Claude/OpenCode not-implemented responses originating in their backend
-  implementations, and no state changes.
+  dispatch, OpenCode not-implemented responses originating in its backend, and no state changes.
 - Protocol tests: correct `turn/steer` payload, expected active turn ID, Codex
   acceptance/rejection, and response correlation amid unrelated notifications.
 - Local-control integration tests: deliver to an already-running fake Codex

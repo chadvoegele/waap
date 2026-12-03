@@ -188,13 +188,13 @@ fn invalid_agent_new_options_do_not_create_records() {
     for (system, flag, diagnostic) in [
         (
             "claude",
-            "--model=example",
-            "only supported with --system codex or pi",
+            "--reasoning-effort=off",
+            "Claude does not support reasoning effort off",
         ),
         (
             "opencode",
             "--reasoning-effort=high",
-            "only supported with --system codex or pi",
+            "only supported with --system claude, codex, or pi",
         ),
         ("pi", "--model= ", "model must not be empty"),
         (

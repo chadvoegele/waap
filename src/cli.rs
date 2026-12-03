@@ -9,15 +9,17 @@ use crate::ticket::TicketStatus;
 #[command(name = "waap")]
 #[command(about = "Waap Agent Automation Platform")]
 pub(crate) struct Cli {
-    /// Enable debug logging.
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help = "Enable debug logging")]
     pub(crate) verbose: bool,
 
     #[arg(long, value_enum, default_value = "human-readable", global = true)]
     pub(crate) output_format: OutputFormat,
 
-    /// Override the shared state directory for the application repository.
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Override the shared state directory for the application repository"
+    )]
     pub(crate) waap_root: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -32,16 +34,16 @@ pub(crate) enum OutputFormat {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Create missing state directories without changing existing records.
+    #[command(about = "Create missing state directories without changing existing records")]
     Init,
-    /// Validate waap state.
+    #[command(about = "Validate waap state")]
     Check,
-    /// Manage agents.
+    #[command(about = "Manage agents")]
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
     },
-    /// Manage tickets.
+    #[command(about = "Manage tickets")]
     Ticket {
         #[command(subcommand)]
         command: TicketCommand,
@@ -50,34 +52,60 @@ pub(crate) enum Command {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Delivery {
+    #[value(help = "Start a turn; reject if the agent is running")]
     Start,
+    #[value(help = "Steer the running agent without starting an idle agent")]
     Steer,
+    #[value(help = "Steer if running; otherwise attempt to start")]
     Asap,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AgentCommand {
-    /// Create an agent without starting a backend session.
+    #[command(about = "Create an agent without starting a backend session")]
     New {
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, value_enum, default_value = "pi")]
+        #[arg(
+            long,
+            value_enum,
+            default_value = "pi",
+            help = "Backend to use for this agent"
+        )]
         system: AgentSystem,
-        #[arg(long, value_parser = parse_non_empty_model)]
+        #[arg(
+            long,
+            value_parser = parse_non_empty_model,
+            help = "Model override for Claude, Codex, or Pi",
+            long_help = "Model override for Claude, Codex, or Pi. Takes precedence over CLAUDE_MODEL, CODEX_MODEL, or WAAP_PI_MODEL, respectively."
+        )]
         model: Option<String>,
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            help = "Reasoning effort for Claude, Codex, or Pi",
+            long_help = "Reasoning effort for Claude, Codex, or Pi.\n\nClaude: low, medium, high, xhigh, max.\nCodex: all listed values except off.\nPi: all listed values except none and ultra."
+        )]
         reasoning_effort: Option<ReasoningEffort>,
     },
-    /// Start a turn or steer an active turn. Reads redirected stdin unless --text is supplied.
+    #[command(
+        about = "Start a turn or steer a running agent. Reads redirected stdin unless --text is supplied",
+        after_help = "Claude and Pi can resume completed or aborted agents with a saved session ID.\nClaude, Codex, and Pi support steering.\nClaude steering may interrupt the current model turn and continue in the same session."
+    )]
     Prompt {
         #[arg(long)]
         agent_id: String,
-        #[arg(long, value_enum, default_value = "asap")]
+        #[arg(
+            long,
+            value_enum,
+            default_value = "asap",
+            help = "How to deliver the prompt"
+        )]
         delivery: Delivery,
         #[arg(long)]
         text: Option<String>,
     },
-    /// Get an existing agent's record.
+    #[command(about = "Get an existing agent's record")]
     Get {
         #[arg(long)]
         agent_id: String,
@@ -86,7 +114,7 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         agent_id: Option<String>,
     },
-    /// List existing agent ids.
+    #[command(about = "List existing agent ids")]
     List {
         #[arg(long, value_enum)]
         status: Option<AgentStatus>,
@@ -103,7 +131,7 @@ fn parse_non_empty_model(value: &str) -> Result<String, String> {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TicketCommand {
-    /// Create a new ticket from stdin.
+    #[command(about = "Create a new ticket from stdin")]
     New {
         #[arg(long)]
         name: Option<String>,
@@ -111,12 +139,12 @@ pub(crate) enum TicketCommand {
         #[arg(long)]
         depends_on: Vec<String>,
     },
-    /// Get an existing ticket.
+    #[command(about = "Get an existing ticket")]
     Get {
         #[arg(long)]
         ticket_id: String,
     },
-    /// Update an existing ticket.
+    #[command(about = "Update an existing ticket")]
     Update {
         #[arg(long)]
         ticket_id: String,
@@ -127,7 +155,7 @@ pub(crate) enum TicketCommand {
         #[arg(long)]
         remove_depends_on: Vec<String>,
     },
-    /// List existing ticket ids.
+    #[command(about = "List existing ticket ids")]
     List {
         #[arg(long, value_enum)]
         status: Option<TicketStatus>,
@@ -148,6 +176,36 @@ mod tests {
     use crate::agent::{AgentStatus, AgentSystem, ReasoningEffort};
     use crate::cli::OutputFormat;
     use crate::ticket::TicketStatus;
+
+    #[test]
+    fn agent_help_explains_backend_options_and_prompt_delivery() {
+        let new_help = Cli::try_parse_from(["waap", "agent", "new", "--help"])
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "[default: pi]",
+            "[possible values: acp, opencode, claude, codex, pi]",
+            "Model override for Claude, Codex, or Pi",
+            "Claude: low, medium, high, xhigh, max.",
+            "Codex: all listed values except off.",
+            "Pi: all listed values except none and ultra.",
+        ] {
+            assert!(new_help.contains(detail), "{new_help}");
+        }
+
+        let prompt_help = Cli::try_parse_from(["waap", "agent", "prompt", "--help"])
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "[default: asap]",
+            "Steer if running; otherwise attempt to start",
+            "Claude and Pi can resume completed or aborted agents",
+            "Claude, Codex, and Pi support steering",
+            "Claude steering may interrupt the current model turn",
+        ] {
+            assert!(prompt_help.contains(detail), "{prompt_help}");
+        }
+    }
 
     #[test]
     fn parses_init_command() {

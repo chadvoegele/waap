@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn running_agents_without_sessions_preserve_other_backends_local_stop() {
+    fn running_opencode_agents_without_sessions_preserve_local_stop() {
         let _lock = crate::agent::OPENCODE_ENV_LOCK.lock().unwrap();
         let names = [
             "OPENCODE_SERVER_URL",
@@ -278,28 +278,21 @@ mod tests {
         for name in names {
             std::env::remove_var(name);
         }
-        for system in ["claude", "opencode"] {
-            let dir = tempdir().unwrap();
-            crate::test_git::init_repo_with_commit(dir.path());
-            write_agent(dir.path(), "aa-test", "running");
-            let path = dir.path().join("agents/aa-test/agent.md");
-            let text = fs::read_to_string(&path)
-                .unwrap()
-                .replace("system = \"opencode\"", &format!("system = \"{system}\""));
-            fs::write(path, text).unwrap();
-            // An invalid control root is irrelevant to these backends.
-            let result = super::stop_agents_with_systems(
-                dir.path(),
-                Err(io::Error::other("invalid control root")),
-                Some("aa-test"),
-            )
-            .unwrap();
-            assert_eq!(
-                result.agent_stops[0].outcome,
-                crate::agent::backend::AbortOutcome::Stopped
-            );
-            assert_eq!(result.agent_stops[0].report.metadata.status, "aborted");
-        }
+        let dir = tempdir().unwrap();
+        crate::test_git::init_repo_with_commit(dir.path());
+        write_agent(dir.path(), "aa-test", "running");
+        // An invalid control root is irrelevant to OpenCode.
+        let result = super::stop_agents_with_systems(
+            dir.path(),
+            Err(io::Error::other("invalid control root")),
+            Some("aa-test"),
+        )
+        .unwrap();
+        assert_eq!(
+            result.agent_stops[0].outcome,
+            crate::agent::backend::AbortOutcome::Stopped
+        );
+        assert_eq!(result.agent_stops[0].report.metadata.status, "aborted");
         for (name, value) in names.into_iter().zip(previous) {
             if let Some(value) = value {
                 std::env::set_var(name, value);
@@ -659,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_stop_kills_claude_process_instead_of_opencode_abort() {
+    fn agent_stop_passes_the_claude_session_to_the_backend() {
         let dir = tempdir().unwrap();
         crate::test_git::init_repo_with_commit(dir.path());
         write_claude_agent_with_session(dir.path(), "aa-00000001", "running", "ses_claude");
@@ -685,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_stop_direct_backends_handle_mixed_system_sessions() {
+    fn agent_stop_passes_session_ids_for_mixed_backends() {
         let dir = tempdir().unwrap();
         crate::test_git::init_repo_with_commit(dir.path());
         write_agent_with_session(dir.path(), "aa-00000001", "running", Some("ses_open"));
@@ -713,12 +706,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_stop_does_not_mark_aborted_when_claude_kill_fails() {
+    fn agent_stop_does_not_mark_aborted_when_claude_stop_fails() {
         let dir = tempdir().unwrap();
         crate::test_git::init_repo_with_commit(dir.path());
         write_claude_agent_with_session(dir.path(), "aa-00000001", "running", "ses_claude");
         let mut backend = Backend::Fake(FakeBackend {
-            abort_error: Some("kill failed".to_string()),
+            abort_error: Some("stop failed".to_string()),
             ..FakeBackend::default()
         });
 

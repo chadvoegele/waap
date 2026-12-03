@@ -69,8 +69,7 @@ A running record without a persisted system must fail stop with an invalid
 metadata error and no state change. Ready cancellation remains local and does
 not require a backend or socket.
 
-Pi and Codex accept `agent new --model` and `--reasoning-effort`; Claude and
-OpenCode reject these options. Pi accepts `off`, `minimal`, `low`,
+Pi accepts `agent new --model` and `--reasoning-effort`. Pi accepts `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, and `max`, forwards the value unchanged to
 `--thinking`, and rejects `none` and `ultra`.
 
