@@ -230,11 +230,24 @@ impl ClaudeRunner {
             _ = std::future::ready(()) => {},
         }
         let initial_id = Uuid::new_v4().to_string();
-        self.send(
-            user_message(&self.session_id, &initial_id, &self.prompt, false),
-            Instant::now() + TIMEOUT,
-        )
-        .await?;
+        if let Err(error) = self
+            .send(
+                user_message(&self.session_id, &initial_id, &self.prompt, false),
+                Instant::now() + TIMEOUT,
+            )
+            .await
+        {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                // Claude can close stdin before its exit status is available.
+                // Let it finish rather than losing the failure to cleanup.
+                return match self.close_and_wait().await {
+                    Ok(status) if !status.success() => Ok(RunOutcome::from_exit_status(status)),
+                    Ok(_) => Err(error),
+                    Err(wait_error) => super::process::collapse_errors(Err(error), Err(wait_error)),
+                };
+            }
+            return Err(error);
+        }
         let mut active = false;
         let mut steering: Option<Steering> = None;
         let mut interrupt: Option<Interrupt> = None;
