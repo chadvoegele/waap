@@ -272,8 +272,15 @@ fn acknowledged_end_session_with_interrupted_background_turn_completes() {
         String::from_utf8_lossy(&output.stderr).contains("keeping the successful result"),
         "{output:?}"
     );
-    assert_eq!(fixture.state()["status"], "completed");
+    let first = fixture.state();
+    assert_eq!(first["status"], "completed");
     assert_eq!(fixture.read_frames("end_session.jsonl").len(), 1);
+    // The completed turn resumes normally in the same session.
+    assert_success(&fixture.prompt().output().unwrap());
+    assert_eq!(fixture.state(), first);
+    let inputs = fixture.input();
+    assert_eq!(inputs[1]["args"][1], "--resume");
+    assert_eq!(inputs[1]["args"][2], first["session_id"]);
 }
 
 #[test]
@@ -308,7 +315,7 @@ fn background_notification_result_does_not_settle_the_prompt() {
 }
 
 #[test]
-fn resume_failed_continues_the_same_agent_and_session() {
+fn failed_agent_stays_terminal() {
     let fixture = Fixture::new();
     let failed = fixture
         .prompt()
@@ -318,192 +325,19 @@ fn resume_failed_continues_the_same_agent_and_session() {
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
     let before = fixture.state();
     assert_eq!(before["status"], "failed");
-
-    // A plain prompt keeps the failure and names the explicit recovery flag.
-    let plain = fixture.prompt().output().unwrap();
-    assert!(!plain.status.success());
-    let stderr = String::from_utf8_lossy(&plain.stderr);
-    assert!(stderr.contains("failed -> running"), "{stderr}");
-    assert!(stderr.contains("--resume-failed"), "{stderr}");
+    uuid::Uuid::parse_str(before["session_id"].as_str().unwrap()).unwrap();
+    for mut command in [fixture.prompt(), fixture.steer(false), fixture.steer(true)] {
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(fixture.state(), before);
+    }
+    let output = fixture.prompt().arg("--delivery=start").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("failed -> running"),
+        "{output:?}"
+    );
     assert_eq!(fixture.state(), before);
     assert_eq!(fixture.input().len(), 1);
-
-    let steer = fixture
-        .prompt()
-        .args(["--resume-failed", "--delivery=steer"])
-        .output()
-        .unwrap();
-    assert!(!steer.status.success());
-    assert_eq!(fixture.state(), before);
-
-    let recovered = fixture
-        .command()
-        .args(["agent", "prompt", "--agent-id", ID, "--resume-failed"])
-        .args(["--text", "Continue from the saved session."])
-        .output()
-        .unwrap();
-    assert_success(&recovered);
-    let after = fixture.state();
-    assert_eq!(after["status"], "completed");
-    assert_eq!(after["session_id"], before["session_id"]);
-    let inputs = fixture.input();
-    assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[1]["args"][1], "--resume");
-    assert_eq!(inputs[1]["args"][2], before["session_id"]);
-    // Only the new prompt is sent; the failed prompt is not replayed.
-    assert_eq!(
-        inputs[1]["input"]["message"]["content"],
-        "Continue from the saved session."
-    );
-}
-
-fn seed_failed_record(fixture: &Fixture, id: &str, extra: &str) -> std::path::PathBuf {
-    let path = fixture
-        .root
-        .path()
-        .join(format!(".state/agents/{id}/agent.md"));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let name = id.trim_start_matches("aa-");
-    fs::write(
-        &path,
-        format!(
-            "+++\nname = \"{name}\"\ncreation_date = 2026-06-18T15:00:34Z\nstatus = \"failed\"\n{extra}+++\n"
-        ),
-    )
-    .unwrap();
-    path
-}
-
-#[test]
-fn resume_failed_recovers_a_preexisting_failed_record() {
-    const SESSION: &str = "11111111-2222-4333-8444-555555555555";
-    let fixture = Fixture::new();
-    seed_failed_record(
-        &fixture,
-        "aa-legacy",
-        &format!("session_id = \"{SESSION}\"\nsystem = \"claude\"\nmodel = \"opus\"\n"),
-    );
-    let output = fixture
-        .command()
-        .args([
-            "agent",
-            "prompt",
-            "--agent-id",
-            "aa-legacy",
-            "--resume-failed",
-        ])
-        .args(["--text", "Next step."])
-        .output()
-        .unwrap();
-    assert_success(&output);
-    let input = &fixture.input()[0];
-    assert_eq!(input["args"][1], "--resume");
-    assert_eq!(input["args"][2], SESSION);
-    assert!(input["args"]
-        .as_array()
-        .unwrap()
-        .ends_with(&["--model".into(), "opus".into()]));
-    let record = fixture
-        .command()
-        .args([
-            "--output-format",
-            "json",
-            "agent",
-            "get",
-            "--agent-id",
-            "aa-legacy",
-        ])
-        .output()
-        .unwrap();
-    let record: Value = serde_json::from_slice(&record.stdout).unwrap();
-    assert_eq!(record["metadata"]["status"], "completed");
-    assert_eq!(record["metadata"]["session_id"], SESSION);
-}
-
-#[test]
-fn resume_failed_rejects_unrecoverable_records_and_keeps_real_errors() {
-    const SESSION: &str = "11111111-2222-4333-8444-555555555555";
-    let fixture = Fixture::new();
-    for (id, extra, diagnostic) in [
-        (
-            "aa-nosession",
-            "system = \"claude\"\n".to_owned(),
-            "no saved session",
-        ),
-        (
-            "aa-badsession",
-            "session_id = \"not-a-uuid\"\nsystem = \"claude\"\n".to_owned(),
-            "invalid saved Claude session",
-        ),
-        (
-            "aa-pi",
-            format!("session_id = \"{SESSION}\"\nsystem = \"pi\"\n"),
-            "only Claude",
-        ),
-    ] {
-        let path = seed_failed_record(&fixture, id, &extra);
-        let before = fs::read(&path).unwrap();
-        let output = fixture
-            .command()
-            .args([
-                "agent",
-                "prompt",
-                "--agent-id",
-                id,
-                "--resume-failed",
-                "--text",
-                "x",
-            ])
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{id}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
-            "{id}: {output:?}"
-        );
-        assert_eq!(fs::read(&path).unwrap(), before, "{id}");
-    }
-    assert!(!fixture.root.path().join("transcript.jsonl").exists());
-
-    // A resumed turn that fails again is reported and recorded as failed.
-    seed_failed_record(
-        &fixture,
-        "aa-again",
-        &format!("session_id = \"{SESSION}\"\nsystem = \"claude\"\n"),
-    );
-    let output = fixture
-        .command()
-        .args([
-            "agent",
-            "prompt",
-            "--agent-id",
-            "aa-again",
-            "--resume-failed",
-            "--text",
-            "x",
-        ])
-        .env("FAKE_CLAUDE_MODE", "result-error")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Claude reported an unsuccessful result")
-    );
-    let record = fixture
-        .command()
-        .args([
-            "--output-format",
-            "json",
-            "agent",
-            "get",
-            "--agent-id",
-            "aa-again",
-        ])
-        .output()
-        .unwrap();
-    let record: Value = serde_json::from_slice(&record.stdout).unwrap();
-    assert_eq!(record["metadata"]["status"], "failed");
-    assert_eq!(fixture.input()[0]["args"][2], SESSION);
 }
 
 #[test]

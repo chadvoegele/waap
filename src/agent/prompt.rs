@@ -47,45 +47,23 @@ enum Route {
     },
 }
 
-fn route_prompt(
-    root: &Path,
-    id: &str,
-    delivery: Delivery,
-    resume_failed: bool,
-) -> io::Result<Route> {
+fn route_prompt(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> {
     let _lock = crate::state::StateLock::acquire(root)?;
     let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
-    if resume_failed {
-        validate_failed_resume(id, status, &metadata, delivery)?;
-        // failed -> running is allowed only for this explicit recovery request.
-        metadata.status = AgentStatus::Running.as_str().to_owned();
-    } else {
-        if let Some(system) = &metadata.system {
-            system.validate_delivery(status, metadata.session_id.is_some(), delivery)?;
-        }
-        if status == AgentStatus::Running && delivery != Delivery::Start {
-            return Ok(Route::Steer);
-        }
-        if delivery == Delivery::Steer {
-            return Err(invalid(format!(
-                "agent {id} is {}, expected running",
-                status.as_str()
-            )));
-        }
-        transition_agent_status(&mut metadata, AgentStatus::Running).map_err(|error| {
-            if status == AgentStatus::Failed
-                && metadata.system == Some(AgentSystem::Claude)
-                && metadata.session_id.is_some()
-            {
-                invalid(format!(
-                    "{error}; to continue agent {id}'s saved Claude session, rerun with --resume-failed"
-                ))
-            } else {
-                error
-            }
-        })?;
+    if let Some(system) = &metadata.system {
+        system.validate_delivery(status, metadata.session_id.is_some(), delivery)?;
     }
+    if status == AgentStatus::Running && delivery != Delivery::Start {
+        return Ok(Route::Steer);
+    }
+    if delivery == Delivery::Steer {
+        return Err(invalid(format!(
+            "agent {id} is {}, expected running",
+            status.as_str()
+        )));
+    }
+    transition_agent_status(&mut metadata, AgentStatus::Running)?;
     if status != AgentStatus::Ready && metadata.session_id.is_none() {
         return Err(invalid(format!(
             "agent {id} has no saved session to resume; create a new agent for a fresh session"
@@ -112,65 +90,16 @@ fn route_prompt(
     })
 }
 
-pub(crate) struct PromptRequest<'a> {
-    pub(crate) agent_id: &'a str,
-    pub(crate) delivery: Delivery,
-    /// Explicitly resume a failed Claude agent's saved session.
-    pub(crate) resume_failed: bool,
-    pub(crate) text: &'a str,
-}
-
-/// Recovery never replays the failed prompt or falls back to a fresh session.
-fn validate_failed_resume(
-    id: &str,
-    status: AgentStatus,
-    metadata: &super::AgentMetadata,
-    delivery: Delivery,
-) -> io::Result<()> {
-    if status != AgentStatus::Failed {
-        return Err(invalid(format!(
-            "agent {id} is {}; --resume-failed applies only to failed agents",
-            status.as_str()
-        )));
-    }
-    if delivery == Delivery::Steer {
-        return Err(invalid(
-            "--resume-failed starts a turn; it cannot be combined with --delivery=steer",
-        ));
-    }
-    if metadata.system != Some(AgentSystem::Claude) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "--resume-failed supports only Claude agents",
-        ));
-    }
-    let Some(session_id) = &metadata.session_id else {
-        return Err(invalid(format!(
-            "agent {id} has no saved session to resume; create a new agent for a fresh session"
-        )));
-    };
-    uuid::Uuid::parse_str(session_id).map_err(|_| {
-        invalid(format!(
-            "agent {id} has an invalid saved Claude session; create a new agent"
-        ))
-    })?;
-    Ok(())
-}
-
 pub(crate) fn prompt_agent(
     repository_root: &Path,
     root: &Path,
     control: io::Result<ControlRoot>,
     output: &OutputFormat,
-    request: PromptRequest<'_>,
+    agent_id: &str,
+    delivery: Delivery,
+    text: &str,
 ) -> io::Result<ExitCode> {
-    let PromptRequest {
-        agent_id,
-        delivery,
-        resume_failed,
-        text,
-    } = request;
-    match route_prompt(root, agent_id, delivery, resume_failed)? {
+    match route_prompt(root, agent_id, delivery)? {
         Route::Steer => {
             steer_agent(control, agent_id, text)?;
             print_steering_report(output, agent_id);
@@ -405,7 +334,6 @@ fn persist_agent_status(
 
 #[cfg(test)]
 mod tests {
-    use super::PromptRequest;
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::atomic::Ordering;
@@ -438,7 +366,7 @@ mod tests {
     ) -> std::io::Result<ExitCode> {
         let route = {
             let _lock = CODEX_ENV_LOCK.lock().unwrap();
-            route_prompt(root, id, Delivery::Start, false)?
+            route_prompt(root, id, Delivery::Start)?
         };
         let Route::Start { session_id, .. } = route else {
             unreachable!()
@@ -506,7 +434,7 @@ mod tests {
                     {
                         continue;
                     }
-                    let Err(error) = route_prompt(root.path(), id, delivery, false) else {
+                    let Err(error) = route_prompt(root.path(), id, delivery) else {
                         panic!("unexpected ACP route for {status:?}, {session_id:?}, {delivery:?}");
                     };
                     let kind = if *status == AgentStatus::Running && delivery == Delivery::Start {
@@ -684,7 +612,7 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "running");
 
-        let error = route_prompt(dir.path(), agent_id, Delivery::Start, false)
+        let error = route_prompt(dir.path(), agent_id, Delivery::Start)
             .err()
             .unwrap();
 
@@ -777,12 +705,9 @@ mod tests {
             dir.path(),
             Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
-            PromptRequest {
-                agent_id,
-                delivery: Delivery::Start,
-                resume_failed: false,
-                text: PROMPT,
-            },
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -818,12 +743,9 @@ mod tests {
             dir.path(),
             Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
-            PromptRequest {
-                agent_id,
-                delivery: Delivery::Start,
-                resume_failed: false,
-                text: PROMPT,
-            },
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -855,12 +777,9 @@ mod tests {
             dir.path(),
             Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
-            PromptRequest {
-                agent_id,
-                delivery: Delivery::Start,
-                resume_failed: false,
-                text: PROMPT,
-            },
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -893,12 +812,9 @@ mod tests {
             dir.path(),
             Err(std::io::Error::other("control root unavailable")),
             &OutputFormat::Json,
-            PromptRequest {
-                agent_id,
-                delivery: Delivery::Start,
-                resume_failed: false,
-                text: PROMPT,
-            },
+            agent_id,
+            Delivery::Start,
+            PROMPT,
         )
         .unwrap_err();
 
@@ -1298,7 +1214,7 @@ mod tests {
         let agent_id = "aa-00000001";
         seed_agent_record(dir.path(), agent_id, "ready");
         assert!(matches!(
-            route_prompt(dir.path(), agent_id, Delivery::Start, false).unwrap(),
+            route_prompt(dir.path(), agent_id, Delivery::Start).unwrap(),
             Route::Start { .. }
         ));
         assert_eq!(
@@ -1628,12 +1544,9 @@ mod tests {
             root.path(),
             Ok(control),
             &OutputFormat::Json,
-            PromptRequest {
-                agent_id: id,
-                delivery: Delivery::Asap,
-                resume_failed: false,
-                text: "new owner",
-            },
+            id,
+            Delivery::Asap,
+            "new owner",
         )
         .unwrap();
         receiver.join().unwrap();
@@ -1673,7 +1586,7 @@ mod tests {
                 .unwrap();
                 let path = agent_path(dir.path(), id);
                 let before = std::fs::read(&path).unwrap();
-                let route = route_prompt(dir.path(), id, delivery, false);
+                let route = route_prompt(dir.path(), id, delivery);
                 match route {
                     Ok(Route::Start { session_id, .. }) => {
                         assert_eq!(expected, "start");
@@ -1687,160 +1600,6 @@ mod tests {
                 }
                 if expected != "start" {
                     assert_eq!(std::fs::read(path).unwrap(), before);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn resume_failed_routes_only_failed_claude_agents_with_a_valid_session() {
-        use AgentStatus::*;
-        const SESSION: &str = "00000000-0000-4000-8000-000000000001";
-        let claude = Some(AgentSystem::Claude);
-        for (status, system, session, delivery, resume_failed, expected) in [
-            (
-                Failed,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Start,
-                true,
-                "start",
-            ),
-            (
-                Failed,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "start",
-            ),
-            (
-                Failed,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Steer,
-                true,
-                "cannot be combined",
-            ),
-            (
-                Failed,
-                claude.clone(),
-                None,
-                Delivery::Asap,
-                true,
-                "no saved session",
-            ),
-            (
-                Failed,
-                claude.clone(),
-                Some("saved"),
-                Delivery::Asap,
-                true,
-                "invalid saved Claude session",
-            ),
-            (
-                Failed,
-                Some(AgentSystem::Pi),
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "only Claude",
-            ),
-            (
-                Failed,
-                Some(AgentSystem::Codex),
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "only Claude",
-            ),
-            (
-                Failed,
-                None,
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "only Claude",
-            ),
-            (
-                Completed,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "only to failed",
-            ),
-            (
-                Aborted,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "only to failed",
-            ),
-            (
-                Running,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Asap,
-                true,
-                "only to failed",
-            ),
-            (
-                Ready,
-                claude.clone(),
-                None,
-                Delivery::Asap,
-                true,
-                "only to failed",
-            ),
-            (
-                Failed,
-                claude.clone(),
-                Some(SESSION),
-                Delivery::Asap,
-                false,
-                "rerun with --resume-failed",
-            ),
-            (
-                Failed,
-                Some(AgentSystem::Pi),
-                Some(SESSION),
-                Delivery::Asap,
-                false,
-                "failed -> running",
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let id = "aa-recover";
-            write_agent_record(
-                dir.path(),
-                id,
-                &AgentMetadata {
-                    name: None,
-                    creation_date: "2026-06-18T15:00:34Z".into(),
-                    status: status.as_str().into(),
-                    session_id: session.map(str::to_owned),
-                    system: system.clone(),
-                    options: AgentRunOptions::default(),
-                },
-            )
-            .unwrap();
-            let path = agent_path(dir.path(), id);
-            let before = std::fs::read(&path).unwrap();
-            let case = format!("{status:?} {system:?} {session:?} {delivery:?} {resume_failed}");
-            match route_prompt(dir.path(), id, delivery, resume_failed) {
-                Ok(Route::Start { session_id, .. }) => {
-                    assert_eq!(expected, "start", "{case}");
-                    assert_eq!(session_id.as_deref(), session, "{case}");
-                    let record = load_agent_metadata(dir.path(), id).unwrap();
-                    assert_eq!(record.status, "running", "{case}");
-                    assert_eq!(record.session_id.as_deref(), session, "{case}");
-                }
-                Ok(Route::Steer) => panic!("{case} steered"),
-                Err(error) => {
-                    assert!(error.to_string().contains(expected), "{case}: {error}");
-                    assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
                 }
             }
         }

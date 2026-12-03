@@ -600,12 +600,9 @@ mod tests {
             dir.path(),
             Err(io::Error::other("control root unavailable")),
             &crate::cli::OutputFormat::Json,
-            crate::agent::prompt::PromptRequest {
-                agent_id: "aa-test",
-                delivery: crate::cli::Delivery::Start,
-                resume_failed: false,
-                text: "not submitted",
-            },
+            "aa-test",
+            crate::cli::Delivery::Start,
+            "not submitted",
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
