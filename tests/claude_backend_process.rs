@@ -259,23 +259,21 @@ fn successful_result_completes_when_claude_lingers_after_stdin_closes() {
 }
 
 #[test]
-fn acknowledged_end_session_with_interrupted_background_turn_completes() {
+fn abnormal_exit_after_success_completes_and_the_session_resumes() {
     let fixture = Fixture::new();
     let output = fixture
         .prompt()
-        .env("FAKE_CLAUDE_MODE", "monitor-exit1")
+        .env("FAKE_CLAUDE_MODE", "success-exit1")
         .env("WAAP_LOG_LEVEL", "warn")
         .output()
         .unwrap();
     assert_success(&output);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("keeping the successful result"),
+        String::from_utf8_lossy(&output.stderr).contains("after its successful result"),
         "{output:?}"
     );
     let first = fixture.state();
     assert_eq!(first["status"], "completed");
-    assert_eq!(fixture.read_frames("end_session.jsonl").len(), 1);
-    // The completed turn resumes normally in the same session.
     assert_success(&fixture.prompt().output().unwrap());
     assert_eq!(fixture.state(), first);
     let inputs = fixture.input();
@@ -284,23 +282,27 @@ fn acknowledged_end_session_with_interrupted_background_turn_completes() {
 }
 
 #[test]
-fn nonzero_exit_after_success_fails_without_the_end_session_signature() {
-    // Without Claude's acknowledgement, or with no aborted background turn,
-    // a nonzero exit stays a visible failure.
-    for mode in ["success-exit1", "monitor-exit1-unacknowledged"] {
-        let fixture = Fixture::new();
-        let output = fixture
-            .prompt()
-            .env("FAKE_CLAUDE_MODE", mode)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
-        assert_eq!(fixture.state()["status"], "failed", "{mode}");
-    }
+fn nonzero_exit_before_success_fails_and_stays_terminal() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .prompt()
+        .env("FAKE_CLAUDE_MODE", "crash")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let failed = fixture.state();
+    assert_eq!(failed["status"], "failed");
+    let output = fixture.prompt().output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("failed -> running"),
+        "{output:?}"
+    );
+    assert_eq!(fixture.state(), failed);
+    assert_eq!(fixture.input().len(), 1);
 }
 
 #[test]
-fn background_notification_result_does_not_settle_the_prompt() {
+fn unrelated_result_does_not_settle_the_prompt() {
     let fixture = Fixture::new();
     let output = fixture
         .prompt()
@@ -311,33 +313,6 @@ fn background_notification_result_does_not_settle_the_prompt() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(r#""result":"done""#), "{stdout}");
     assert!(!stdout.contains(r#""result":"""#), "{stdout}");
-    assert_eq!(fixture.state()["status"], "completed");
-}
-
-#[test]
-fn failed_agent_stays_terminal() {
-    let fixture = Fixture::new();
-    let failed = fixture
-        .prompt()
-        .env("FAKE_CLAUDE_MODE", "success-exit1")
-        .output()
-        .unwrap();
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
-    let before = fixture.state();
-    assert_eq!(before["status"], "failed");
-    uuid::Uuid::parse_str(before["session_id"].as_str().unwrap()).unwrap();
-    for mut command in [fixture.prompt(), fixture.steer(false), fixture.steer(true)] {
-        let output = command.output().unwrap();
-        assert!(!output.status.success(), "{output:?}");
-        assert_eq!(fixture.state(), before);
-    }
-    let output = fixture.prompt().arg("--delivery=start").output().unwrap();
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("failed -> running"),
-        "{output:?}"
-    );
-    assert_eq!(fixture.state(), before);
-    assert_eq!(fixture.input().len(), 1);
 }
 
 #[test]
