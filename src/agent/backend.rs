@@ -65,7 +65,7 @@ impl AgentSessionRun {
 
 pub(super) enum Runner {
     Acp(Box<AcpRunner>),
-    Claude(super::claude::ClaudeRunner),
+    Claude(Box<super::claude::ClaudeRunner>),
     Codex(Box<super::codex::CodexRunner>),
     Opencode(super::opencode::OpencodeRunner),
     Pi(Box<super::pi::PiRunner>),
@@ -127,7 +127,7 @@ impl AgentSystem {
     }
 
     pub(super) fn supports_resume(&self) -> bool {
-        matches!(self, Self::Pi)
+        matches!(self, Self::Pi | Self::Claude)
     }
 }
 
@@ -149,7 +149,7 @@ impl Backend {
     ) -> io::Result<AgentSessionRun> {
         match self {
             Self::Acp(b) => b.start(context, receiver).await,
-            Self::Claude(b) => b.start(context, receiver).await,
+            Self::Claude(b) => b.start(context, session_id, receiver).await,
             Self::Codex(b) => b.start(context, receiver).await,
             Self::Opencode(b) => b.start(context, receiver).await,
             Self::Pi(b) => b.start(context, session_id, receiver).await,

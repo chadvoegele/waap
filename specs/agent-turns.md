@@ -1,7 +1,7 @@
 +++
 status = "final"
 created = 2026-11-26
-last_update = 2026-11-29
+last_update = 2026-12-03
 +++
 
 # Agent prompt delivery
@@ -50,7 +50,7 @@ Prompt input ───→ Delivery routing ───→ Turn owner ───→ 
 
 ### Agent creation and input
 
-`agent new [--system <backend>] [--name <name>] [--model <model>] [--reasoning-effort <level>]` must return a WAAP agent ID and write a metadata-only `agent.md` with `creation_date`, `status = "ready"`, and `system`. The default backend is Pi. Pi and Codex accept model and effort settings; if supplied, store them as `model` and `reasoning_effort` and use them ahead of the backend's environment defaults on each start. `agent new` does not read stdin or open a session.
+`agent new [--system <backend>] [--name <name>] [--model <model>] [--reasoning-effort <level>]` must return a WAAP agent ID and write a metadata-only `agent.md` with `creation_date`, `status = "ready"`, and `system`. The default backend is Pi. Claude, Codex, and Pi accept model and effort settings; if supplied, store them as `model` and `reasoning_effort` and use them ahead of the backend's environment defaults on each start. `agent new` does not read stdin or open a session.
 
 Naming is unchanged. With `--name`, WAAP stores the supplied name in `name` and generates an `aa-` ID from its slug using the existing length and collision rules. Without `--name`, WAAP generates an `aa-` ID with eight random hexadecimal characters and omits `name`. Later commands address the agent by ID.
 
@@ -72,7 +72,7 @@ Starting a turn preserves backend output streaming. Do not add an output field o
 
 ### Starting and resuming turns
 
-Start on the agent’s backend and send the prompt. When the record has no session ID, persist the first ID from the backend. A `completed` or `aborted` agent must have a saved ID and a backend that supports follow-up turns. Pi is the only such backend. Pass a saved ID to Pi as `--session-id <id>` and leave it unchanged in WAAP state. Pi decides whether to open an existing session or create one; WAAP does not inspect its session store.
+Start on the agent’s backend and send the prompt. When the record has no session ID, persist the first ID from the backend. A `completed` or `aborted` agent must have a saved ID and a backend that supports follow-up turns. Claude and Pi support follow-up turns. Pass the saved ID to Claude as `--resume <id>` and to Pi as `--session-id <id>`. Leave it unchanged in WAAP state. WAAP does not inspect backend session stores.
 
 Each WAAP process that starts a turn owns only that turn and exits after settlement. A follow-up uses a new WAAP process to resume the saved backend session. Backend turn IDs, when available, remain in memory and must not be written to WAAP state.
 

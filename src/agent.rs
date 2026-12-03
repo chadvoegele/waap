@@ -353,7 +353,7 @@ impl AgentRunOptions {
         if self.model.is_some() || self.reasoning_effort.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--model and --reasoning-effort are only supported with --system codex or pi",
+                "--model and --reasoning-effort are only supported with --system claude, codex, or pi",
             ));
         }
         Ok(())
@@ -394,7 +394,11 @@ impl AgentSystem {
                 Some(_) => opencode::OpencodeBackend::from_env()?,
                 None => opencode::OpencodeBackend::default(),
             })),
-            AgentSystem::Claude => Ok(backend::Backend::Claude(claude::ClaudeBackend::from_env())),
+            AgentSystem::Claude => Ok(backend::Backend::Claude(
+                options
+                    .map(claude::ClaudeBackend::from_env)
+                    .unwrap_or_default(),
+            )),
             AgentSystem::Codex => match options {
                 Some(options) => Ok(backend::Backend::Codex(codex::CodexBackend::from_env(
                     options,
