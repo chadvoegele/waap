@@ -29,11 +29,13 @@ agent_id=$(waap --output-format json agent new --system pi | jq -er '.agent_id')
 
 This creates `${waap_data}/agents/<agent-id>/agent.md`. IDs start with `aa-` followed by the `--name` slug or eight lowercase hex characters. Use the returned ID.
 
+**Start turns in the background by default.** When `waap agent prompt` starts a turn, it stays in the foreground and streams agent output to stdout until the turn ends. Use a tool that runs a shell command in the background and returns the result on completion.
+
 ```sh
 waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
-This starts the turn with prompt text from stdin. Alternatively, pass `--text`.
+Pass `--text` instead of redirecting stdin if you prefer.
 
 Steer the active turn with `waap agent prompt --agent-id "$agent_id" --delivery=steer --text='Focus on keyboard navigation.'`.
 
@@ -192,7 +194,7 @@ To effectively use waap, follow this loop:
 1. Create tickets for work to be done. (`cat ticket.md | waap ticket new ...`)
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
     1. Create agents to complete the work. (`waap agent new ...`)
-    2. Send each agent its task. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
+    2. Start each agent’s turn in the background. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
     3. Add new tickets as needed. (`cat new_ticket.md | waap ticket new ...`)
 
 ### Software Factory Loop
@@ -201,11 +203,11 @@ To build a software factory, follow this loop:
 
 1. Draft a `spec.md` including any diagrams, or associated files describing the program.
 1. Create a planner ticket to create tickets for implementing the program. (`cat ticket.md | waap ticket new ...`)
-1. Create a planner and send it the planning instructions with `waap agent prompt --agent-id "$planner_id" --delivery=start`.
+1. Create a planner and run `waap agent prompt --agent-id "$planner_id" --delivery=start < planning.md` in the background. Wait for the planner to finish before assigning tickets.
 1. While there are unblocked tickets, (`waap ticket list --status pending --unblocked`)
     1. Create developer agents. (`waap agent new ...`)
-    1. Send each developer its instructions. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
-    1. Run end-to-end tests.
+    1. Start each developer’s turn in the background. (`waap agent prompt --agent-id ... --delivery=start < task.md`)
+    1. Wait for the developers to finish, then run end-to-end tests.
     1. Verify all aspects of the spec have been implemented.
     1. Add new tickets as needed to address spec drift, testing, or refactoring. (`cat new_ticket.md | waap ticket new ...`)
 
