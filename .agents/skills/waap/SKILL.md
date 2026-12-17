@@ -29,10 +29,10 @@ agent_id=$(waap --output-format json agent new --system pi | jq -er '.agent_id')
 
 This creates `${waap_data}/agents/<agent-id>/agent.md`. IDs start with `aa-` followed by the `--name` slug or eight lowercase hex characters. Use the returned ID.
 
-**Start turns in the background by default.** When `waap agent prompt` starts a turn, it stays in the foreground and streams agent output to stdout until the turn ends. Use a tool that runs a shell command in the background and returns the result on completion (e.g. `process`, if available).
+**Start turns in the background by default.** When `waap agent prompt` starts a turn, it stays in the foreground and streams agent output to stdout until the turn ends. Use a tool that runs a shell command in the background and returns the result on completion.
 
 ```sh
-waap agent prompt --agent-id "$agent_id" --delivery=start < task.md
+waap agent prompt --agent-id "$agent_id" < task.md
 ```
 
 Pass `--text` instead of redirecting stdin if you prefer.
