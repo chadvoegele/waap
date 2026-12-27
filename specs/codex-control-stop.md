@@ -45,7 +45,7 @@ The response must distinguish confirmed acceptance from rejection and uncertain 
 
 The Codex run owner must persist `aborted` after an intentional stop or signal successfully interrupts the run, and perform socket, child, and worktree cleanup. A rejected or failed interrupt must remain a failure rather than being mislabeled a successful abort. Natural completion and unrelated errors retain existing semantics; terminal state must not be overwritten by a racing CLI. The stop CLI must not hold the state lock while waiting on the owner or independently mark a live Codex run aborted. Existing human/JSON stop reporting should remain compatible, documenting any necessary acknowledgement-versus-completion distinction.
 
-Missing or stale sockets, legacy live runners lacking stop support, and startup races must produce clear errors without claiming that the agent stopped or repairing state. Ready-agent stop and CLI stop-all selection remain supported. Mixed backend stop-all must preserve Claude/OpenCode behavior without deadlocking Codex finalization. No persisted-state migration is required.
+Stale existing sockets, legacy live runners lacking stop support, invalid runtime configuration, and rejected stop requests must produce clear errors without claiming that the agent stopped or repairing state. When a running agent's expected control socket is absent (`ENOENT`), `agent stop` marks the record `aborted` via the existing metadata-checked transition (`Stopped agent`). Tradeoff: a control socket can also be absent before startup binds it, and updating metadata does not terminate any process. Ready-agent stop and CLI stop-all selection remain supported. Mixed backend stop-all must preserve Claude/OpenCode behavior without deadlocking Codex finalization. No persisted-state migration is required.
 
 ## Typed request contract
 
@@ -88,10 +88,12 @@ a terminal status; `waap agent get` reports the final state.
 Connect and frame I/O each allow five seconds. Native acknowledgement allows
 30 seconds plus five seconds for response delivery. Interrupted completion is
 bounded to 30 seconds after acknowledgement. Shutdown drains bounded in-flight
-handlers before removing the socket. Missing/stale sockets, startup before socket
-publication, or older runners lacking stop support return errors without changing
-state. Lost delivery or acknowledgement reports unknown acceptance without retry
-or signal fallback.
+handlers before removing the socket. Absent control sockets (`ENOENT`) persist
+`aborted` through the existing metadata check without killing any process (even
+during startup before socket publication). Stale existing sockets, invalid
+runtime configuration, or older runners lacking stop support return errors
+without changing state. Lost delivery or acknowledgement reports unknown
+acceptance without retry or signal fallback.
 
 ## Pi integration
 

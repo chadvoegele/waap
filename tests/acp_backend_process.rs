@@ -674,7 +674,7 @@ fn prepare_resume(status: &str) -> Project {
     project
 }
 
-fn assert_active_rejections(project: &Project) {
+fn assert_active_prompt_rejections(project: &Project) {
     let before = fs::read(project.record()).unwrap();
     for (delivery, detail) in [
         ("steer", "acp: steering"),
@@ -698,6 +698,12 @@ fn assert_active_rejections(project: &Project) {
             detail,
         );
     }
+    assert_eq!(fs::read(project.record()).unwrap(), before);
+}
+
+fn assert_active_rejections(project: &Project) {
+    let before = fs::read(project.record()).unwrap();
+    assert_active_prompt_rejections(project);
     for args in [
         vec!["agent", "stop", "--agent-id", ID],
         vec!["agent", "stop"],
@@ -818,7 +824,11 @@ fn owner_signals_interrupt_startup_and_active_transport_and_reap_the_child() {
         });
         let in_prompt = matches!(mode, "hold-prompt" | "blocked-prompt-write");
         project.assert_record("running", in_prompt.then_some(SESSION));
-        assert_active_rejections(&project);
+        if in_prompt {
+            assert_active_rejections(&project);
+        } else {
+            assert_active_prompt_rejections(&project);
+        }
         owner.signal(signal);
         let (exit, stdout, stderr) = owner.finish();
         assert_eq!(exit.success(), in_prompt, "{mode}: {stdout}\n{stderr}");
@@ -840,4 +850,78 @@ fn owner_signals_interrupt_startup_and_active_transport_and_reap_the_child() {
         assert_eq!(project.received().len(), count);
         project.assert_cleaned_up();
     }
+}
+
+#[test]
+fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_errors() {
+    let project = prepare_resume("running");
+    let before = fs::read(project.record()).unwrap();
+
+    // Runtime configuration and permission errors still fail without mutating state.
+    assert_rejected(
+        project
+            .cli()
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(["agent", "stop", "--agent-id", ID])
+            .output()
+            .unwrap(),
+        "XDG_RUNTIME_DIR must be set",
+    );
+    fs::set_permissions(project.file("runtime"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_rejected(
+        project
+            .cli()
+            .args(["agent", "stop", "--agent-id", ID])
+            .output()
+            .unwrap(),
+        "private (0700)",
+    );
+    fs::set_permissions(project.file("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Existing stale socket and dangling symlink fall through to original ACP unsupported stop.
+    let socket = project.socket();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    drop(std::os::unix::net::UnixDatagram::bind(&socket).unwrap());
+    assert_rejected(
+        project
+            .cli()
+            .args(["agent", "stop", "--agent-id", ID])
+            .output()
+            .unwrap(),
+        "interrupt the owning invocation",
+    );
+    assert_eq!(fs::read(project.record()).unwrap(), before);
+    fs::remove_file(&socket).unwrap();
+
+    std::os::unix::fs::symlink(project.file("nowhere"), &socket).unwrap();
+    assert_rejected(
+        project
+            .cli()
+            .args(["agent", "stop", "--agent-id", ID])
+            .output()
+            .unwrap(),
+        "interrupt the owning invocation",
+    );
+    assert_eq!(fs::read(project.record()).unwrap(), before);
+    fs::remove_file(&socket).unwrap();
+
+    // Missing socket (ENOENT) aborts specific and stop-all without WAAP_ACP_COMMAND.
+    let specific = assert_ok(
+        project
+            .cli()
+            .args(["agent", "stop", "--agent-id", ID])
+            .output()
+            .unwrap(),
+    );
+    let report: Value = serde_json::from_slice(&specific.stdout).unwrap();
+    assert_eq!(report["stopped_agents"][0]["agent_id"], ID);
+    assert_eq!(report["stopped_agents"][0]["metadata"]["status"], "aborted");
+    project.assert_record("aborted", Some(SESSION));
+
+    let project_all = prepare_resume("running");
+    let all = assert_ok(project_all.cli().args(["agent", "stop"]).output().unwrap());
+    let report: Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(report["stopped_agents"][0]["agent_id"], ID);
+    assert_eq!(report["stopped_agents"][0]["metadata"]["status"], "aborted");
+    project_all.assert_record("aborted", Some(SESSION));
 }

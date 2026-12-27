@@ -566,7 +566,7 @@ fn stop_acknowledges_without_state_mutation_or_lock_during_remote_wait() {
 }
 
 #[test]
-fn stop_missing_stale_legacy_and_rejected_endpoints_preserve_running_state() {
+fn stop_aborts_on_missing_socket_and_preserves_stale_legacy_rejected_and_runtime_errors() {
     let fixture = Fixture::new();
     let before = fixture.snapshot();
     let stop = || {
@@ -576,12 +576,56 @@ fn stop_missing_stale_legacy_and_rejected_endpoints_preserve_running_state() {
             .output()
             .unwrap()
     };
-    assert!(diagnostic(&stop()).contains("cannot connect"));
+
+    // Runtime configuration and permission errors still fail without mutating state.
+    for runtime in [None, Some("")] {
+        let mut command = fixture.command();
+        command.args(["agent", "stop", "--agent-id", "aa-test"]);
+        match runtime {
+            None => {
+                command.env_remove("XDG_RUNTIME_DIR");
+            }
+            Some(value) => {
+                command.env("XDG_RUNTIME_DIR", value);
+            }
+        }
+        assert!(diagnostic(&command.output().unwrap()).contains("XDG_RUNTIME_DIR must be set"));
+    }
+    fs::set_permissions(fixture.runtime.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(diagnostic(&stop()).contains("private (0700)"));
+    fs::set_permissions(fixture.runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let missing_runtime = fixture.runtime.path().join("missing-runtime");
+    assert!(diagnostic(
+        &fixture
+            .command()
+            .env("XDG_RUNTIME_DIR", &missing_runtime)
+            .args(["agent", "stop", "--agent-id", "aa-test"])
+            .output()
+            .unwrap()
+    )
+    .contains("invalid runtime directory"));
+    let long_runtime = fixture.runtime.path().join("x".repeat(80));
+    fs::create_dir(&long_runtime).unwrap();
+    fs::set_permissions(&long_runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(diagnostic(
+        &fixture
+            .command()
+            .env("XDG_RUNTIME_DIR", &long_runtime)
+            .args(["agent", "stop", "--agent-id", "aa-test"])
+            .output()
+            .unwrap()
+    )
+    .contains("platform limit"));
+
+    // Stale existing socket, dangling symlink, and rejected responses preserve running state.
     let path = fixture.socket();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     drop(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
     assert!(diagnostic(&stop()).contains("stale endpoint"));
-    fs::remove_file(path).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(fixture.runtime.path().join("nowhere"), &path).unwrap();
+    assert!(diagnostic(&stop()).contains("cannot connect"));
+    fs::remove_file(&path).unwrap();
     for code in ["unknown_method", "interrupt_rejected"] {
         let listener = fixture.listener();
         thread::scope(|scope| {
@@ -599,4 +643,21 @@ fn stop_missing_stale_legacy_and_rejected_endpoints_preserve_running_state() {
         fs::remove_file(fixture.socket()).unwrap();
     }
     assert_eq!(fixture.snapshot(), before);
+
+    // Missing control socket (ENOENT) persists aborted through existing stop reporting.
+    for system in ["codex", "claude", "pi", "acp"] {
+        fixture.record("running", Some(system));
+        let output = stop();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Stopped agent aa-test"), "{stdout}");
+        assert!(stdout.contains("Status: aborted"), "{stdout}");
+        let record = fs::read_to_string(fixture.record_path()).unwrap();
+        assert!(record.contains("status = \"aborted\""), "{record}");
+        assert!(
+            record.contains("session_id = \"original-session\""),
+            "{record}"
+        );
+    }
 }
