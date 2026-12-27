@@ -52,8 +52,6 @@ waap agent stop --agent-id "$agent_id"
 waap agent stop
 ```
 
-For `acp`, `claude`, `codex`, and `pi`, if a `running` agent's expected control socket is missing (`ENOENT`), `waap agent stop` marks the record `aborted`. Tradeoff: a socket can also be absent during startup, and updating metadata does not terminate any process. Stale existing sockets and invalid runtime configuration still fail without changing state.
-
 ## State Model
 
 Use the waap CLI to change plain-text records. To track state in Git, use a checkout you manage and commit changes yourself.
