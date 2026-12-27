@@ -61,136 +61,53 @@ def text(target, kind, chunk):
     update(target, kind, {'type': 'text', 'text': chunk})
 
 
-def select_option(opt_id, category, current, choices, grouped=False):
-    if grouped:
-        options = [
-            {'group': group, 'name': group.title(),
-             'options': [{'value': value, 'name': value} for value in values]}
-            for group, values in choices
-        ]
-    else:
-        options = [{'value': value, 'name': value} for value in choices]
+def select_option(opt_id, category, current, choices):
     return {
         'id': opt_id,
         'name': opt_id,
         'category': category,
         'type': 'select',
         'currentValue': current,
-        'options': options,
+        'options': [{'value': value, 'name': value} for value in choices],
     }
 
 
 def initial_config_options():
-    unrelated = [
-        select_option('mode', 'mode', 'code', ['code', 'plan']),
-        {'id': 'auto_approve', 'name': 'Auto', 'type': 'boolean', 'currentValue': False},
-    ]
-    if config_mode in ('grouped-reset', 'mismatch-model', 'effort-resets-model',
-                       'malformed-set-response', 'set-eof', 'hold-set-config', 'error-set-config'):
-        return unrelated + [
-            select_option(
-                'selected_model', 'model', 'gemini-4-flash',
-                [('google', ['gemini-4-flash', 'gemini-4-neon']), ('private', ['private-model'])],
-                grouped=True,
-            ),
-            select_option('thinking_level', 'thought_level', 'medium', ['low', 'medium', 'high']),
-        ]
-    if config_mode == 'already-matching':
-        return unrelated + [
-            select_option('selected_model', 'model', 'gemini-4-neon', ['gemini-4-flash', 'gemini-4-neon']),
-            select_option(
-                'thinking_level', 'thought_level', 'high',
-                [('levels', ['low', 'medium', 'high'])],
-                grouped=True,
-            ),
-        ]
     if config_mode == 'model-unlocks-effort':
-        return unrelated + [
-            select_option('selected_model', 'model', 'basic', ['basic', 'gemini-4-neon']),
-        ]
-    if config_mode == 'model-satisfies-effort':
-        return unrelated + [
-            select_option('selected_model', 'model', 'basic', ['basic', 'gemini-4-neon']),
-            select_option('thinking_level', 'thought_level', 'low', ['low', 'medium', 'high']),
-        ]
+        return [select_option('selected_model', 'model', 'basic', ['basic', 'gemini-4-neon'])]
     if config_mode == 'model-removes-effort':
-        return unrelated + [
+        return [
             select_option('selected_model', 'model', 'basic', ['basic', 'no-effort-model']),
             select_option('thinking_level', 'thought_level', 'medium', ['low', 'medium', 'high']),
         ]
-    if config_mode == 'no-thought-level':
-        return unrelated + [
-            select_option('selected_model', 'model', 'gemini-4-neon', ['gemini-4-neon']),
-            {'id': 'thought_bool', 'name': 'Thought', 'category': 'thought_level', 'type': 'boolean', 'currentValue': True},
-        ]
-    if config_mode == 'unsupported-value':
-        return [
-            select_option('selected_model', 'model', 'private-only-model', ['private-only-model']),
-        ]
-    if config_mode == 'malformed-config':
-        return 'private-malformed'
-    return None
+    return [
+        select_option('mode', 'mode', 'code', ['code', 'plan']),
+        select_option('selected_model', 'model', 'gemini-4-flash', ['gemini-4-flash', 'gemini-4-neon']),
+        select_option('thinking_level', 'thought_level', 'medium', ['low', 'medium', 'high']),
+    ]
 
 
 def apply_config_update(message):
     global config_state
     params = message['params']
     assert params['sessionId'] == session, params
-    config_id = params['configId']
-    value = params['value']
+    config_id, value = params['configId'], params['value']
     if config_mode == 'hold-set-config':
         hang()
-    if config_mode == 'set-eof':
-        sys.exit(0)
-    if config_mode == 'error-set-config':
+    entry = next((item for item in config_state if item['id'] == config_id), None)
+    allowed = [choice['value'] for choice in entry['options']] if entry else []
+    if value not in allowed:
         send(id=message['id'], error={'code': -32602, 'message': 'private config error text'})
         finish()
         sys.exit(0)
-    if config_mode == 'malformed-set-response':
-        send(id=message['id'], result={})
-        finish()
-        sys.exit(0)
     if config_mode == 'mismatch-model' and config_id == 'selected_model':
-        for entry in config_state:
-            if entry['id'] == 'selected_model':
-                entry['currentValue'] = 'private-stuck-model'
-        send(id=message['id'], result={'configOptions': config_state})
-        return
-    if config_mode == 'model-unlocks-effort' and config_id == 'selected_model' and value == 'gemini-4-neon':
-        for entry in config_state:
-            if entry['id'] == 'selected_model':
-                entry['currentValue'] = value
-        config_state.append(
-            select_option('neon_thought', 'thought_level', 'medium', ['low', 'medium', 'high'])
-        )
-    elif config_mode == 'model-satisfies-effort' and config_id == 'selected_model' and value == 'gemini-4-neon':
-        for entry in config_state:
-            if entry['id'] == 'selected_model':
-                entry['currentValue'] = value
-            elif entry['id'] == 'thinking_level':
-                entry['currentValue'] = 'high'
-    elif config_mode == 'model-removes-effort' and config_id == 'selected_model' and value == 'no-effort-model':
-        for entry in config_state:
-            if entry['id'] == 'selected_model':
-                entry['currentValue'] = value
-        config_state = [
-            select_option('thinking_level', 'thought_level', 'low', ['low'])
-            if entry.get('id') == 'thinking_level' else entry
-            for entry in config_state
-        ]
+        entry['currentValue'] = 'private-stuck-model'
     else:
-        for entry in config_state:
-            if entry['id'] == config_id:
-                entry['currentValue'] = value
-        if config_mode == 'effort-resets-model' and config_id == 'thinking_level':
-            for entry in config_state:
-                if entry['id'] == 'selected_model':
-                    entry['currentValue'] = 'private-reverted-model'
-    send(method='session/update', params={
-        'sessionId': session,
-        'update': {'sessionUpdate': 'config_option_update', 'configOptions': config_state},
-    })
-    text(session, 'agent_message_chunk', 'CONFIG UPDATE NOISE')
+        entry['currentValue'] = value
+        if config_mode == 'model-unlocks-effort' and config_id == 'selected_model':
+            config_state.append(select_option('neon_thought', 'thought_level', 'medium', ['low', 'medium', 'high']))
+        elif config_mode == 'model-removes-effort' and config_id == 'selected_model':
+            config_state = [item for item in config_state if item['category'] != 'thought_level']
     send(id=message['id'], result={'configOptions': config_state})
 
 

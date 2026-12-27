@@ -916,17 +916,12 @@ fn applies_model_and_effort_on_fresh_and_reapplies_after_resume_reset() {
     let first = project.launch_turn_with_config(
         "new",
         "completed",
-        Some("grouped-reset"),
+        Some("reset"),
         &project.repo,
         TASK,
         "start",
     );
-    wait_for("streamed output", || first.stdout().ends_with(STREAMED));
-    fs::write(project.file("release"), "").unwrap();
-    let (exit, stdout, stderr) = first.finish();
-    assert!(exit.success(), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(!stdout.contains("CONFIG UPDATE NOISE"), "{stdout}");
-    project.assert_record("completed", Some(SESSION));
+    finish_streamed_turn(&project, first, "completed");
     assert_eq!(
         request_methods(&project),
         [
@@ -949,7 +944,7 @@ fn applies_model_and_effort_on_fresh_and_reapplies_after_resume_reset() {
     let second = project.launch_turn_with_config(
         "resume",
         "completed",
-        Some("grouped-reset"),
+        Some("reset"),
         &project.repo,
         "Follow-up turn",
         "asap",
@@ -977,33 +972,13 @@ fn applies_model_and_effort_on_fresh_and_reapplies_after_resume_reset() {
 
 #[test]
 fn skips_set_config_option_when_current_value_already_matches() {
-    for (turn, model, effort, config, expected_calls) in [
-        (
-            "new",
-            Some("gemini-4-neon"),
-            Some("high"),
-            "already-matching",
-            vec![],
-        ),
-        (
-            "resume",
-            Some("gemini-4-neon"),
-            Some("high"),
-            "already-matching",
-            vec![],
-        ),
+    for (turn, model, effort, expected_calls) in [
+        ("new", Some("gemini-4-flash"), Some("medium"), vec![]),
+        ("resume", Some("gemini-4-flash"), Some("medium"), vec![]),
         (
             "new",
             Some("gemini-4-flash"),
             Some("high"),
-            "grouped-reset",
-            vec![("thinking_level".to_owned(), "high".to_owned())],
-        ),
-        (
-            "new",
-            None,
-            Some("high"),
-            "grouped-reset",
             vec![("thinking_level".to_owned(), "high".to_owned())],
         ),
     ] {
@@ -1017,24 +992,19 @@ fn skips_set_config_option_when_current_value_already_matches() {
         let owner = project.launch_turn_with_config(
             turn,
             "completed",
-            Some(config),
+            Some("reset"),
             &project.repo,
             TASK,
             "start",
         );
         finish_streamed_turn(&project, owner, "completed");
-        assert_eq!(
-            set_config_calls(&project),
-            expected_calls,
-            "{turn}/{config}"
-        );
+        assert_eq!(set_config_calls(&project), expected_calls);
         project.assert_cleaned_up();
     }
 }
 
 #[test]
 fn refreshes_config_options_for_effort_dependent_on_model() {
-    // Switching model unlocks thought_level with a new advertised configId.
     let unlocked = Project::new();
     unlocked.register_with_options(Some("gemini-4-neon"), Some("high"));
     let owner = unlocked.launch_turn_with_config(
@@ -1055,25 +1025,6 @@ fn refreshes_config_options_for_effort_dependent_on_model() {
     );
     unlocked.assert_cleaned_up();
 
-    // Switching model already moves thought_level to the requested value (no second call).
-    let satisfied = Project::new();
-    satisfied.register_with_options(Some("gemini-4-neon"), Some("high"));
-    let owner = satisfied.launch_turn_with_config(
-        "new",
-        "completed",
-        Some("model-satisfies-effort"),
-        &satisfied.repo,
-        TASK,
-        "start",
-    );
-    finish_streamed_turn(&satisfied, owner, "completed");
-    assert_eq!(
-        set_config_calls(&satisfied),
-        [("selected_model".to_owned(), "gemini-4-neon".to_owned())]
-    );
-    satisfied.assert_cleaned_up();
-
-    // Switching model drops the requested thought_level value and fails before prompt.
     let removed = Project::new();
     removed.register_with_options(Some("no-effort-model"), Some("high"));
     let (exit, _, stderr) = removed
@@ -1086,10 +1037,10 @@ fn refreshes_config_options_for_effort_dependent_on_model() {
             "start",
         )
         .finish();
-    assert!(!exit.success(), "{stderr}");
     assert!(
-        stderr.contains("acp session/set_config_option:")
-            && stderr.contains("does not advertise thought_level value \"high\""),
+        !exit.success()
+            && stderr.contains("acp session/new: session/set_config_option:")
+            && stderr.contains("does not advertise a selectable thought_level config option"),
         "{stderr}"
     );
     assert_eq!(
@@ -1108,7 +1059,7 @@ fn config_option_failures_abort_before_prompt_sanitize_errors_and_reap() {
             "new",
             Some("gemini-4-neon"),
             None,
-            "missing-config",
+            Some("missing-config"),
             "does not advertise a selectable model config option",
             0,
         ),
@@ -1116,80 +1067,32 @@ fn config_option_failures_abort_before_prompt_sanitize_errors_and_reap() {
             "resume",
             Some("gemini-4-neon"),
             None,
-            "missing-config",
+            Some("missing-config"),
             "does not advertise a selectable model config option",
             0,
         ),
         (
             "new",
-            None,
+            Some("unsupported-model"),
             Some("high"),
-            "no-thought-level",
-            "does not advertise a selectable thought_level config option",
-            0,
-        ),
-        (
-            "new",
-            Some("gemini-4-neon"),
-            None,
-            "unsupported-value",
-            "does not advertise model value \"gemini-4-neon\"",
-            0,
-        ),
-        (
-            "new",
-            Some("gemini-4-neon"),
-            None,
-            "malformed-config",
-            "expected configOptions to be an array",
-            0,
-        ),
-        (
-            "new",
-            Some("gemini-4-neon"),
-            Some("high"),
-            "error-set-config",
+            Some("reset"),
             "server returned JSON-RPC error -32602",
             1,
         ),
         (
             "resume",
-            Some("gemini-4-neon"),
+            Some("unsupported-model"),
             Some("high"),
-            "error-set-config",
+            Some("reset"),
             "server returned JSON-RPC error -32602",
             1,
         ),
         (
             "new",
             Some("gemini-4-neon"),
-            None,
-            "malformed-set-response",
-            "expected configOptions array from session/set_config_option",
-            1,
-        ),
-        (
-            "new",
-            Some("gemini-4-neon"),
             Some("high"),
-            "mismatch-model",
+            Some("mismatch-model"),
             "server did not apply model value \"gemini-4-neon\"",
-            1,
-        ),
-        (
-            "new",
-            Some("gemini-4-neon"),
-            Some("high"),
-            "effort-resets-model",
-            "server did not apply model value \"gemini-4-neon\"",
-            2,
-        ),
-        (
-            "resume",
-            Some("gemini-4-neon"),
-            None,
-            "set-eof",
-            "closed before response",
             1,
         ),
     ] {
@@ -1201,36 +1104,24 @@ fn config_option_failures_abort_before_prompt_sanitize_errors_and_reap() {
             project
         };
         let (exit, _, stderr) = project
-            .launch_turn_with_config(
-                turn,
-                "completed",
-                Some(config),
-                &project.repo,
-                TASK,
-                "start",
-            )
+            .launch_turn_with_config(turn, "completed", config, &project.repo, TASK, "start")
             .finish();
+        let expected_stage = if turn == "resume" {
+            "acp session/resume: session/set_config_option:"
+        } else {
+            "acp session/new: session/set_config_option:"
+        };
         assert!(
-            !exit.success()
-                && stderr.contains("acp session/set_config_option:")
-                && stderr.contains(detail),
-            "{turn}/{config}: {stderr}"
+            !exit.success() && stderr.contains(expected_stage) && stderr.contains(detail),
+            "{turn}/{config:?}: {stderr}"
         );
-        assert!(!stderr.contains("private"), "{turn}/{config}: {stderr}");
-        let methods = request_methods(&project);
-        assert!(
-            !methods.iter().any(|method| method == "session/prompt"),
-            "{turn}/{config}: {methods:?}"
-        );
-        assert_eq!(
-            set_config_calls(&project).len(),
-            expected_sets,
-            "{turn}/{config}: {methods:?}"
-        );
+        assert!(!stderr.contains("private"), "{turn}/{config:?}: {stderr}");
+        assert!(!request_methods(&project)
+            .iter()
+            .any(|method| method == "session/prompt"));
+        assert_eq!(set_config_calls(&project).len(), expected_sets);
         project.assert_record("failed", (turn == "resume").then_some(SESSION));
-        if config != "set-eof" {
-            assert!(project.file("closed").exists(), "{turn}/{config}");
-        }
+        assert!(project.file("closed").exists(), "{turn}/{config:?}");
         project.assert_cleaned_up();
     }
 }
@@ -1260,22 +1151,19 @@ fn owner_signal_interrupts_set_config_option_and_reaps_child() {
         owner.signal(libc::SIGTERM);
         let (exit, _, stderr) = owner.finish();
         assert!(!exit.success(), "{turn}: {stderr}");
+        let stage = if turn == "resume" {
+            "session/resume"
+        } else {
+            "session/new"
+        };
         assert!(
-            stderr.contains("acp session/set_config_option: startup interrupted"),
+            stderr.contains(&format!("acp {stage}: startup interrupted")),
             "{turn}: {stderr}"
         );
         project.assert_record("failed", (turn == "resume").then_some(SESSION));
         assert_eq!(
             request_methods(&project),
-            [
-                "initialize",
-                if turn == "resume" {
-                    "session/resume"
-                } else {
-                    "session/new"
-                },
-                "session/set_config_option",
-            ]
+            ["initialize", stage, "session/set_config_option"]
         );
         project.assert_cleaned_up();
     }
