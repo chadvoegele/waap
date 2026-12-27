@@ -386,10 +386,10 @@ impl AgentSystem {
             self.validate_options(options)?;
         }
         match self {
-            AgentSystem::Acp => Ok(backend::Backend::Acp(match options {
-                Some(_) => acp::AcpBackend::from_env()?,
-                None => acp::AcpBackend::default(),
-            })),
+            AgentSystem::Acp => match options {
+                Some(_) => Ok(backend::Backend::Acp(acp::AcpBackend::from_env()?)),
+                None => Err(acp::active_stop_unsupported()),
+            },
             AgentSystem::Opencode => Ok(backend::Backend::Opencode(match options {
                 Some(_) => opencode::OpencodeBackend::from_env()?,
                 None => opencode::OpencodeBackend::default(),
@@ -682,7 +682,6 @@ mod tests {
         }
 
         for (system, expected_type) in [
-            (AgentSystem::Acp, "agent::acp::AcpBackend"),
             (AgentSystem::Opencode, "agent::opencode::OpencodeBackend"),
             (AgentSystem::Claude, "agent::claude::ClaudeBackend"),
             (AgentSystem::Codex, "agent::codex::CodexBackend"),
@@ -714,7 +713,6 @@ mod tests {
             env::remove_var(name);
         }
 
-        AgentSystem::Acp.backend(None).unwrap();
         AgentSystem::Claude.backend(None).unwrap();
         AgentSystem::Codex.backend(None).unwrap();
         AgentSystem::Pi.backend(None).unwrap();

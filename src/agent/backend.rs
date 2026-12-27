@@ -114,9 +114,7 @@ pub(super) struct AbortContext<'a> {
 }
 
 impl AbortContext<'_> {
-    async fn connect_live_owner(
-        &self,
-    ) -> io::Result<Option<super::control::client::ControlClient>> {
+    async fn stop_live_owner(self) -> io::Result<AbortOutcome> {
         use super::control::{client::ControlClient, SocketPath};
 
         let root = self
@@ -124,39 +122,12 @@ impl AbortContext<'_> {
             .as_ref()
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
         let path = SocketPath::for_agent(root, self.agent_id)?;
-        match ControlClient::connect(path.as_path()).await {
-            Ok(client) => Ok(Some(client)),
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && std::fs::symlink_metadata(path.as_path())
-                        .is_err_and(|meta| meta.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(self.agent_error(error)),
-        }
-    }
-
-    async fn stop_live_owner(self) -> io::Result<AbortOutcome> {
-        let Some(mut client) = self.connect_live_owner().await? else {
-            return Ok(AbortOutcome::Stopped);
-        };
-        client
-            .stop()
+        async { ControlClient::connect(path.as_path()).await?.stop().await }
             .await
-            .map_err(|error| self.agent_error(error))?;
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("agent {}: {error}", self.agent_id))
+            })?;
         Ok(AbortOutcome::StopAccepted)
-    }
-
-    async fn abort_acp(self) -> io::Result<AbortOutcome> {
-        if self.connect_live_owner().await?.is_none() {
-            return Ok(AbortOutcome::Stopped);
-        }
-        Err(acp::active_stop_unsupported())
-    }
-
-    fn agent_error(&self, error: io::Error) -> io::Error {
-        io::Error::new(error.kind(), format!("agent {}: {error}", self.agent_id))
     }
 }
 
@@ -206,7 +177,7 @@ impl Backend {
     }
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         match self {
-            Self::Acp(_) => context.abort_acp().await,
+            Self::Acp(_) => Err(acp::active_stop_unsupported()),
             Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => context.stop_live_owner().await,
             Self::Opencode(b) => b.abort(context).await,
             #[cfg(test)]

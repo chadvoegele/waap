@@ -1,13 +1,15 @@
+use std::fs;
 use std::io;
 use std::path::Path;
 
 use serde_json::json;
 
 use super::backend::{AbortContext, AbortOutcome, Backend};
+use super::control::SocketPath;
 use crate::agent::get::load_agent_report;
 use crate::agent::{
     agent_report_json, load_agent_metadata, print_agent_report_human, transition_agent_status,
-    write_agent_record, AgentReport, AgentStatus,
+    write_agent_record, AgentReport, AgentStatus, AgentSystem,
 };
 use crate::cli::OutputFormat;
 use crate::record::{list_record_ids, WaapRecordKind};
@@ -73,28 +75,58 @@ pub(crate) fn stop_agents_with_systems(
     };
     let mut agent_stops = Vec::new();
     for report in selected {
-        let mut backend = report
-            .metadata
-            .system
-            .as_ref()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid agent metadata: running agent {} has no persisted system; restore its system field before retrying stop",
-                        report.agent_id
-                    ),
-                )
-            })?
-            .backend(None)?;
-        agent_stops.push(stop_agent_session(
-            waap_root,
-            &control_root,
-            &report,
-            &mut backend,
-        )?);
+        agent_stops.push(stop_running_agent(waap_root, &control_root, &report)?);
     }
     Ok(AgentStopReport { agent_stops })
+}
+
+fn stop_running_agent(
+    waap_root: &Path,
+    control_root: &io::Result<ControlRoot>,
+    report: &AgentReport,
+) -> io::Result<AgentStop> {
+    let system = report.metadata.system.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid agent metadata: running agent {} has no persisted system; restore its system field before retrying stop",
+                report.agent_id
+            ),
+        )
+    })?;
+    if uses_control_socket(system) && is_control_socket_missing(control_root, &report.agent_id)? {
+        return finish_agent_stop(waap_root, report, AbortOutcome::Stopped);
+    }
+    let mut backend = system.backend(None)?;
+    stop_agent_session(waap_root, control_root, report, &mut backend)
+}
+
+fn uses_control_socket(system: &AgentSystem) -> bool {
+    match system {
+        AgentSystem::Acp | AgentSystem::Claude | AgentSystem::Codex | AgentSystem::Pi => true,
+        AgentSystem::Opencode => false,
+    }
+}
+
+fn is_control_socket_missing(
+    control_root: &io::Result<ControlRoot>,
+    agent_id: &str,
+) -> io::Result<bool> {
+    let root = control_root
+        .as_ref()
+        .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+    let socket_path = SocketPath::for_agent(root, agent_id)?;
+    match fs::symlink_metadata(socket_path.as_path()) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "agent {agent_id}: failed to inspect control socket {}: {error}",
+                socket_path.as_path().display()
+            ),
+        )),
+    }
 }
 
 fn select_agents_to_stop(
@@ -127,6 +159,14 @@ fn stop_agent_session(
     backend: &mut Backend,
 ) -> io::Result<AgentStop> {
     let outcome = abort_agent_session(waap_root, control_root, report, backend)?;
+    finish_agent_stop(waap_root, report, outcome)
+}
+
+fn finish_agent_stop(
+    waap_root: &Path,
+    report: &AgentReport,
+    outcome: AbortOutcome,
+) -> io::Result<AgentStop> {
     let report = match outcome {
         AbortOutcome::StopAccepted => load_agent_report(waap_root, &report.agent_id)?,
         AbortOutcome::Stopped => persist_stopped_agent(waap_root, report)?,
@@ -797,6 +837,48 @@ mod tests {
     }
 
     #[test]
+    fn opencode_with_session_ignores_missing_control_socket_and_uses_native_stop() {
+        use crate::root::find_control_root_in;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::agent::OPENCODE_ENV_LOCK.lock().unwrap();
+        let names = [
+            "OPENCODE_SERVER_URL",
+            "OPENCODE_SERVER_USERNAME",
+            "OPENCODE_SERVER_PASSWORD",
+            "OPENCODE_SERVER_MODEL",
+        ];
+        let previous = names.map(std::env::var_os);
+        for name in names {
+            std::env::remove_var(name);
+        }
+
+        let dir = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_git::init_repo_with_commit(dir.path());
+        write_agent_with_session(dir.path(), "aa-open", "running", Some("ses_open"));
+
+        // Even with a valid runtime dir and no control socket, OpenCode still routes to native stop.
+        let root = Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap());
+        let error = super::stop_agents_with_systems(dir.path(), root, Some("aa-open")).unwrap_err();
+        assert!(error.to_string().contains("OPENCODE_SERVER_URL"), "{error}");
+        assert_eq!(
+            load_agent_report(dir.path(), "aa-open")
+                .unwrap()
+                .metadata
+                .status,
+            "running"
+        );
+
+        for (name, value) in names.into_iter().zip(previous) {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            }
+        }
+    }
+
+    #[test]
     fn missing_control_socket_aborts_running_agents_across_socket_backends() {
         use crate::agent::backend::AbortOutcome;
         use crate::root::find_control_root_in;
@@ -939,7 +1021,7 @@ mod tests {
             let socket_path = SocketPath::for_agent(&root, &id).unwrap();
             fs::create_dir_all(socket_path.as_path().parent().unwrap()).unwrap();
 
-            // Stale existing socket must fail without mutating state.
+            // Stale existing socket falls through to backend stop without mutating state.
             drop(UnixDatagram::bind(socket_path.as_path()).unwrap());
             let error = super::stop_agents_with_systems(
                 dir.path(),
@@ -947,14 +1029,24 @@ mod tests {
                 Some(&id),
             )
             .unwrap_err();
-            assert!(error.to_string().contains("stale endpoint"), "{error}");
+            if system == "acp" {
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("interrupt the owning invocation"),
+                    "{error}"
+                );
+            } else {
+                assert!(error.to_string().contains("stale endpoint"), "{error}");
+            }
             assert_eq!(
                 fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
                 before
             );
             fs::remove_file(socket_path.as_path()).unwrap();
 
-            // Dangling symlink at socket path must fail without mutating state.
+            // Dangling symlink at socket path falls through to backend stop without mutating state.
             std::os::unix::fs::symlink(runtime.path().join("nowhere"), socket_path.as_path())
                 .unwrap();
             let error = super::stop_agents_with_systems(
@@ -963,12 +1055,38 @@ mod tests {
                 Some(&id),
             )
             .unwrap_err();
-            assert!(error.to_string().contains("cannot connect"), "{error}");
+            if system == "acp" {
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("interrupt the owning invocation"),
+                    "{error}"
+                );
+            } else {
+                assert!(error.to_string().contains("cannot connect"), "{error}");
+            }
             assert_eq!(
                 fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
                 before
             );
             fs::remove_file(socket_path.as_path()).unwrap();
+
+            // Unsearchable socket parent directory fails with PermissionDenied without mutating state.
+            let socket_parent = socket_path.as_path().parent().unwrap();
+            fs::set_permissions(socket_parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = super::stop_agents_with_systems(
+                dir.path(),
+                Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap()),
+                Some(&id),
+            )
+            .unwrap_err();
+            fs::set_permissions(socket_parent, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
+                before
+            );
 
             // Live ACP socket retains unsupported active-stop error.
             if system == "acp" {

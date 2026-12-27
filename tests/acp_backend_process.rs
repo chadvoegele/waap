@@ -878,7 +878,7 @@ fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_e
     );
     fs::set_permissions(project.file("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Stale existing socket fails without mutating state.
+    // Existing stale socket and dangling symlink fall through to original ACP unsupported stop.
     let socket = project.socket();
     fs::create_dir_all(socket.parent().unwrap()).unwrap();
     drop(std::os::unix::net::UnixDatagram::bind(&socket).unwrap());
@@ -888,7 +888,19 @@ fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_e
             .args(["agent", "stop", "--agent-id", ID])
             .output()
             .unwrap(),
-        "stale endpoint",
+        "interrupt the owning invocation",
+    );
+    assert_eq!(fs::read(project.record()).unwrap(), before);
+    fs::remove_file(&socket).unwrap();
+
+    std::os::unix::fs::symlink(project.file("nowhere"), &socket).unwrap();
+    assert_rejected(
+        project
+            .cli()
+            .args(["agent", "stop", "--agent-id", ID])
+            .output()
+            .unwrap(),
+        "interrupt the owning invocation",
     );
     assert_eq!(fs::read(project.record()).unwrap(), before);
     fs::remove_file(&socket).unwrap();
