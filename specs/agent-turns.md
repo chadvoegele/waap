@@ -50,7 +50,7 @@ Prompt input ───→ Delivery routing ───→ Turn owner ───→ 
 
 ### Agent creation and input
 
-`agent new [--system <backend>] [--name <name>] [--model <model>] [--reasoning-effort <level>]` must return a WAAP agent ID and write a metadata-only `agent.md` with `creation_date`, `status = "ready"`, and `system`. The default backend is Pi. Claude, Codex, and Pi accept model and effort settings; if supplied, store them as `model` and `reasoning_effort` and use them ahead of the backend's environment defaults on each start. `agent new` does not read stdin or open a session.
+`agent new [--system <backend>] [--name <name>] [--model <model>] [--reasoning-effort <level>]` must return a WAAP agent ID and write a metadata-only `agent.md` with `creation_date`, `status = "ready"`, and `system`. The default backend is Pi. ACP, Claude, Codex, and Pi accept model and effort settings; if supplied, store them as `model` and `reasoning_effort`. ACP applies them through `configOptions` on each start or resume, and Claude, Codex, and Pi use them ahead of their environment defaults on each start. `agent new` does not read stdin or open a session.
 
 Naming is unchanged. With `--name`, WAAP stores the supplied name in `name` and generates an `aa-` ID from its slug using the existing length and collision rules. Without `--name`, WAAP generates an `aa-` ID with eight random hexadecimal characters and omits `name`. Later commands address the agent by ID.
 

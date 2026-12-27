@@ -9,7 +9,9 @@ root = Path(os.environ['FAKE_ACP_ROOT'])
 record = Path(os.environ['FAKE_ACP_RECORD'])
 mode = os.environ['FAKE_ACP_MODE']
 turn = os.environ.get('FAKE_ACP_TURN', 'new')
+config_mode = os.environ.get('FAKE_ACP_CONFIG', '')
 session = 'fixture-session-雪'
+config_state = None
 
 
 def log(name, value):
@@ -59,6 +61,139 @@ def text(target, kind, chunk):
     update(target, kind, {'type': 'text', 'text': chunk})
 
 
+def select_option(opt_id, category, current, choices, grouped=False):
+    if grouped:
+        options = [
+            {'group': group, 'name': group.title(),
+             'options': [{'value': value, 'name': value} for value in values]}
+            for group, values in choices
+        ]
+    else:
+        options = [{'value': value, 'name': value} for value in choices]
+    return {
+        'id': opt_id,
+        'name': opt_id,
+        'category': category,
+        'type': 'select',
+        'currentValue': current,
+        'options': options,
+    }
+
+
+def initial_config_options():
+    unrelated = [
+        select_option('mode', 'mode', 'code', ['code', 'plan']),
+        {'id': 'auto_approve', 'name': 'Auto', 'type': 'boolean', 'currentValue': False},
+    ]
+    if config_mode in ('grouped-reset', 'mismatch-model', 'effort-resets-model',
+                       'malformed-set-response', 'set-eof', 'hold-set-config', 'error-set-config'):
+        return unrelated + [
+            select_option(
+                'selected_model', 'model', 'gemini-4-flash',
+                [('google', ['gemini-4-flash', 'gemini-4-neon']), ('private', ['private-model'])],
+                grouped=True,
+            ),
+            select_option('thinking_level', 'thought_level', 'medium', ['low', 'medium', 'high']),
+        ]
+    if config_mode == 'already-matching':
+        return unrelated + [
+            select_option('selected_model', 'model', 'gemini-4-neon', ['gemini-4-flash', 'gemini-4-neon']),
+            select_option(
+                'thinking_level', 'thought_level', 'high',
+                [('levels', ['low', 'medium', 'high'])],
+                grouped=True,
+            ),
+        ]
+    if config_mode == 'model-unlocks-effort':
+        return unrelated + [
+            select_option('selected_model', 'model', 'basic', ['basic', 'gemini-4-neon']),
+        ]
+    if config_mode == 'model-satisfies-effort':
+        return unrelated + [
+            select_option('selected_model', 'model', 'basic', ['basic', 'gemini-4-neon']),
+            select_option('thinking_level', 'thought_level', 'low', ['low', 'medium', 'high']),
+        ]
+    if config_mode == 'model-removes-effort':
+        return unrelated + [
+            select_option('selected_model', 'model', 'basic', ['basic', 'no-effort-model']),
+            select_option('thinking_level', 'thought_level', 'medium', ['low', 'medium', 'high']),
+        ]
+    if config_mode == 'no-thought-level':
+        return unrelated + [
+            select_option('selected_model', 'model', 'gemini-4-neon', ['gemini-4-neon']),
+            {'id': 'thought_bool', 'name': 'Thought', 'category': 'thought_level', 'type': 'boolean', 'currentValue': True},
+        ]
+    if config_mode == 'unsupported-value':
+        return [
+            select_option('selected_model', 'model', 'private-only-model', ['private-only-model']),
+        ]
+    if config_mode == 'malformed-config':
+        return 'private-malformed'
+    return None
+
+
+def apply_config_update(message):
+    global config_state
+    params = message['params']
+    assert params['sessionId'] == session, params
+    config_id = params['configId']
+    value = params['value']
+    if config_mode == 'hold-set-config':
+        hang()
+    if config_mode == 'set-eof':
+        sys.exit(0)
+    if config_mode == 'error-set-config':
+        send(id=message['id'], error={'code': -32602, 'message': 'private config error text'})
+        finish()
+        sys.exit(0)
+    if config_mode == 'malformed-set-response':
+        send(id=message['id'], result={})
+        finish()
+        sys.exit(0)
+    if config_mode == 'mismatch-model' and config_id == 'selected_model':
+        for entry in config_state:
+            if entry['id'] == 'selected_model':
+                entry['currentValue'] = 'private-stuck-model'
+        send(id=message['id'], result={'configOptions': config_state})
+        return
+    if config_mode == 'model-unlocks-effort' and config_id == 'selected_model' and value == 'gemini-4-neon':
+        for entry in config_state:
+            if entry['id'] == 'selected_model':
+                entry['currentValue'] = value
+        config_state.append(
+            select_option('neon_thought', 'thought_level', 'medium', ['low', 'medium', 'high'])
+        )
+    elif config_mode == 'model-satisfies-effort' and config_id == 'selected_model' and value == 'gemini-4-neon':
+        for entry in config_state:
+            if entry['id'] == 'selected_model':
+                entry['currentValue'] = value
+            elif entry['id'] == 'thinking_level':
+                entry['currentValue'] = 'high'
+    elif config_mode == 'model-removes-effort' and config_id == 'selected_model' and value == 'no-effort-model':
+        for entry in config_state:
+            if entry['id'] == 'selected_model':
+                entry['currentValue'] = value
+        config_state = [
+            select_option('thinking_level', 'thought_level', 'low', ['low'])
+            if entry.get('id') == 'thinking_level' else entry
+            for entry in config_state
+        ]
+    else:
+        for entry in config_state:
+            if entry['id'] == config_id:
+                entry['currentValue'] = value
+        if config_mode == 'effort-resets-model' and config_id == 'thinking_level':
+            for entry in config_state:
+                if entry['id'] == 'selected_model':
+                    entry['currentValue'] = 'private-reverted-model'
+    send(method='session/update', params={
+        'sessionId': session,
+        'update': {'sessionUpdate': 'config_option_update', 'configOptions': config_state},
+    })
+    text(session, 'agent_message_chunk', 'CONFIG UPDATE NOISE')
+    send(id=message['id'], result={'configOptions': config_state})
+
+
 def get_capabilities():
     overrides = {
         'cap:omitted': None,
@@ -72,6 +207,7 @@ def get_capabilities():
 
 
 def resume_session():
+    global config_state
     if mode.startswith('cap:'):
         finish()
         return False
@@ -92,7 +228,14 @@ def resume_session():
         finish()
         return False
     text(session, 'agent_message_chunk', 'HISTORY BEFORE PROMPT')
-    send(id=resume['id'], result={'configOptions': []})
+    if config_mode == 'missing-config':
+        result = {}
+    elif config_mode:
+        config_state = initial_config_options()
+        result = {'configOptions': config_state}
+    else:
+        result = {'configOptions': []}
+    send(id=resume['id'], result=result)
     if mode == 'bind-failed':
         finish()
         return False
@@ -100,13 +243,21 @@ def resume_session():
 
 
 def create_session():
+    global config_state
     new = expect('session/new')
     assert new['params'] == {'cwd': os.getcwd(), 'mcpServers': []}
     if mode == 'hold-new':
         hang()
     if mode == 'publication-failed':
         record.write_text(record.read_text().replace('\n+++\n', '\nsession_id = "existing"\n+++\n', 1))
-    send(id=new['id'], result={} if mode == 'no-session' else {'sessionId': session})
+    if mode == 'no-session':
+        result = {}
+    else:
+        result = {'sessionId': session}
+        if config_mode and config_mode != 'missing-config':
+            config_state = initial_config_options()
+            result['configOptions'] = config_state
+    send(id=new['id'], result=result)
     if mode in ('publication-failed', 'bind-failed', 'no-session'):
         finish()
         return False
@@ -140,7 +291,21 @@ def main():
         if select.select([sys.stdin], [], [], 10)[0]:
             (root / 'prompt-pipe-readable').touch()
         hang()
-    prompt = expect('session/prompt')
+    if config_mode:
+        while True:
+            message = receive()
+            if message is None:
+                (root / 'closed').touch()
+                return
+            assert message['jsonrpc'] == '2.0', message
+            if message['method'] == 'session/set_config_option':
+                apply_config_update(message)
+                continue
+            assert message['method'] == 'session/prompt', message
+            prompt = message
+            break
+    else:
+        prompt = expect('session/prompt')
     assert prompt['params']['sessionId'] == session
     saved = record.read_text()
     assert 'status = "running"' in saved and f'session_id = "{session}"' in saved, saved

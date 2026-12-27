@@ -174,7 +174,7 @@ waap agent prompt --agent-id "$agent_id" < task.md
 
 See `waap agent prompt --help` for delivery and session resume.
 
-- ACP: set `WAAP_ACP_COMMAND` when prompting (e.g. `pid-acp` or `agy acp`).
+- ACP: set `WAAP_ACP_COMMAND` when prompting (e.g. `pid-acp` or `agy acp`). Optional `--model` and `--reasoning-effort` are applied via ACP `configOptions` (`model`, `thought_level`) on start and resume.
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
   - `CODEX_REASONING_EFFORT`: overridden by `--reasoning-effort`.

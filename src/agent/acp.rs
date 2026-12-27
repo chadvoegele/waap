@@ -13,9 +13,10 @@ use super::backend::{AgentSessionRun, RunOutcome, Runner, StartContext};
 use super::commands::Command;
 use super::process::{collapse_errors, AgentProcess};
 use super::unsupported_commands::await_with_unsupported_commands;
-use super::AgentStatus;
+use super::{AgentRunOptions, AgentStatus};
 use crate::cli::Delivery;
-use rpc::Client;
+use rpc::{find_select_option, Client};
+use serde_json::Value;
 
 mod rpc;
 
@@ -88,13 +89,15 @@ fn stage(stage: &str, error: io::Error) -> io::Error {
 
 pub(super) struct AcpBackend {
     launch: Launch,
+    options: AgentRunOptions,
 }
 
 impl AcpBackend {
-    pub(super) fn from_env() -> io::Result<Self> {
+    pub(super) fn from_env(options: &AgentRunOptions) -> io::Result<Self> {
         let command = std::env::var("WAAP_ACP_COMMAND").map_err(|_| command_error())?;
         Ok(Self {
             launch: Launch::parse(&command)?,
+            options: options.clone(),
         })
     }
 
@@ -124,6 +127,7 @@ impl AcpBackend {
             &mut signals,
             context.repository_root,
             saved_session,
+            &self.options,
         )
         .await
         {
@@ -151,6 +155,7 @@ async fn establish_session(
     signals: &mut OwnerSignals,
     cwd: &Path,
     saved_session: Option<&str>,
+    options: &AgentRunOptions,
 ) -> io::Result<(StdioClient, String)> {
     let stdin = process
         .take_stdin()
@@ -160,19 +165,89 @@ async fn establish_session(
         .map_err(|error| stage("stdio", error))?;
     let mut client = Client::new(BufReader::new(stdout), stdin, tokio::io::stdout());
     let capabilities = signals.startup("initialize", client.initialize()).await?;
-    let Some(session_id) = saved_session else {
-        let id = signals
-            .startup("session/new", client.new_session(cwd))
-            .await?;
-        return Ok((client, id));
+    let (session_id, config_options) = match saved_session {
+        None => {
+            signals
+                .startup("session/new", client.new_session(cwd))
+                .await?
+        }
+        Some(session_id) => {
+            capabilities
+                .require_resume()
+                .map_err(|error| stage("session/resume", error))?;
+            let config_options = signals
+                .startup("session/resume", client.resume_session(session_id, cwd))
+                .await?;
+            (session_id.to_owned(), config_options)
+        }
     };
-    capabilities
-        .require_resume()
-        .map_err(|error| stage("session/resume", error))?;
-    signals
-        .startup("session/resume", client.resume_session(session_id, cwd))
-        .await?;
-    Ok((client, session_id.to_owned()))
+    apply_config_options(&mut client, signals, &session_id, config_options, options).await?;
+    Ok((client, session_id))
+}
+
+async fn apply_config_options(
+    client: &mut StdioClient,
+    signals: &mut OwnerSignals,
+    session_id: &str,
+    mut config_options: Option<Value>,
+    options: &AgentRunOptions,
+) -> io::Result<()> {
+    let requested = [
+        options.model.as_deref().map(|value| ("model", value)),
+        options
+            .reasoning_effort
+            .map(|effort| ("thought_level", effort.as_str())),
+    ];
+    if requested.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    for (category, value) in requested.into_iter().flatten() {
+        let option = find_select_option(config_options.as_ref(), category)
+            .map_err(|error| stage("session/set_config_option", error))?;
+        let Some(advertised_value) = option.values.iter().find(|choice| choice.as_str() == value)
+        else {
+            return Err(stage(
+                "session/set_config_option",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("server does not advertise {category} value {value:?}"),
+                ),
+            ));
+        };
+        if option.current_value != *advertised_value {
+            let updated = signals
+                .startup(
+                    "session/set_config_option",
+                    client.set_config_option(session_id, &option.id, advertised_value),
+                )
+                .await?;
+            config_options = Some(updated);
+            verify_config_option(config_options.as_ref(), category, value)?;
+        }
+    }
+    for (category, value) in requested.into_iter().flatten() {
+        verify_config_option(config_options.as_ref(), category, value)?;
+    }
+    Ok(())
+}
+
+fn verify_config_option(
+    config_options: Option<&Value>,
+    category: &str,
+    expected: &str,
+) -> io::Result<()> {
+    let option = find_select_option(config_options, category)
+        .map_err(|error| stage("session/set_config_option", error))?;
+    if option.current_value != expected {
+        return Err(stage(
+            "session/set_config_option",
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("server did not apply {category} value {expected:?}"),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 struct OwnerSignals {

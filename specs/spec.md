@@ -42,9 +42,9 @@ Agent metadata is stored in TOML frontmatter.
 name = "List Tickets Developer"
 creation_date = 2026-06-18T15:00:34Z
 status = "ready"  # ready, running, completed, failed, aborted
-system = "pi"  # pi, codex, claude, or opencode
-model = "gpt-6.2-sol"  # optional; Pi and Codex only
-reasoning_effort = "high"  # optional; Pi and Codex only
+system = "pi"  # acp, pi, codex, claude, or opencode
+model = "gpt-6.2-sol"  # optional; ACP, Claude, Codex, and Pi
+reasoning_effort = "high"  # optional; ACP, Claude, Codex, and Pi
 +++
 ```
 
@@ -214,7 +214,7 @@ See [Pi agent system](pi-agent-system.md).
 
 ### acp
 
-See [ACP backend](acp-backend.md) for local stdio servers and `WAAP_ACP_COMMAND`. Completed or aborted ACP agents with a saved session ID resume via `session/resume` when the server advertises `sessionCapabilities.resume`.
+See [ACP backend](acp-backend.md) for local stdio servers, `WAAP_ACP_COMMAND`, and `configOptions` model and reasoning-effort selection. Completed or aborted ACP agents with a saved session ID resume via `session/resume` when the server advertises `sessionCapabilities.resume`.
 
 ### opencode
 

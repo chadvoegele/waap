@@ -194,8 +194,9 @@ fn invalid_agent_new_options_do_not_create_records() {
         (
             "opencode",
             "--reasoning-effort=high",
-            "only supported with --system claude, codex, or pi",
+            "only supported with --system acp, claude, codex, or pi",
         ),
+        ("acp", "--model= ", "model must not be empty"),
         ("pi", "--model= ", "model must not be empty"),
         (
             "pi",
