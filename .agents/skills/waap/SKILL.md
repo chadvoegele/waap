@@ -174,7 +174,7 @@ waap agent prompt --agent-id "$agent_id" < task.md
 
 See `waap agent prompt --help` for delivery and session resume.
 
-- ACP: set `WAAP_ACP_COMMAND` when prompting (e.g. `pid-acp` or `agy acp`); follow-up prompts resume via `session/resume` when the server advertises `sessionCapabilities.resume`.
+- ACP: set `WAAP_ACP_COMMAND` when prompting (e.g. `pid-acp` or `agy acp`).
 - Codex:
   - `CODEX_MODEL`: overridden by `--model`.
   - `CODEX_REASONING_EFFORT`: overridden by `--reasoning-effort`.

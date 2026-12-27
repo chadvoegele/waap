@@ -339,7 +339,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::{fs, io};
 
-    use clap::ValueEnum;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -349,7 +348,7 @@ mod tests {
     use crate::agent::{
         agent_path, agent_report_json, load_agent_metadata, read_agent_record,
         transition_agent_status, write_agent_record, AgentMetadata, AgentReport, AgentRunOptions,
-        AgentStatus, AgentSystem, ACP_ENV_LOCK, CODEX_ENV_LOCK, PI_ENV_LOCK,
+        AgentStatus, AgentSystem, CODEX_ENV_LOCK, PI_ENV_LOCK,
     };
     use crate::cli::{Delivery, OutputFormat};
     use crate::test_git::{init_repo_with_commit, run as git};
@@ -414,86 +413,39 @@ mod tests {
     }
 
     #[test]
-    fn acp_delivery_routing_and_rejections_preserve_records_and_saved_sessions() {
-        let _env_lock = ACP_ENV_LOCK.lock().unwrap();
-        let previous = std::env::var_os("WAAP_ACP_COMMAND");
+    fn reject_invalid_acp_turns_without_claiming_the_record() {
+        use io::ErrorKind::{InvalidInput, Unsupported};
+        use AgentStatus::{Aborted, Completed, Failed, Ready, Running};
+        use Delivery::{Asap, Start, Steer};
+
         let root = tempdir().unwrap();
         init_repo_with_commit(root.path());
         let id = "aa-acp";
         let record = seed_agent_record(root.path(), id, "ready");
-        for status in AgentStatus::value_variants() {
-            for session_id in [
-                None,
-                Some("   ".to_owned()),
-                Some("previous-session".to_owned()),
-            ] {
-                for delivery in [Delivery::Steer, Delivery::Asap, Delivery::Start] {
-                    let mut metadata = load_agent_metadata(root.path(), id).unwrap();
-                    metadata.status = status.as_str().to_owned();
-                    metadata.system = Some(AgentSystem::Acp);
-                    metadata.session_id = session_id.clone();
-                    write_agent_record(root.path(), id, &metadata).unwrap();
-                    let before = fs::read(&record).unwrap();
-
-                    let can_start = delivery != Delivery::Steer
-                        && ((*status == AgentStatus::Ready && session_id.is_none())
-                            || (matches!(status, AgentStatus::Completed | AgentStatus::Aborted)
-                                && session_id.as_deref() == Some("previous-session")));
-
-                    if can_start {
-                        for bad_cmd in [None, Some("agy 'acp")] {
-                            match bad_cmd {
-                                Some(value) => std::env::set_var("WAAP_ACP_COMMAND", value),
-                                None => std::env::remove_var("WAAP_ACP_COMMAND"),
-                            }
-                            let Err(error) = route_prompt(root.path(), id, delivery) else {
-                                panic!("expected invalid WAAP_ACP_COMMAND rejection");
-                            };
-                            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-                            assert!(error.to_string().contains("WAAP_ACP_COMMAND"));
-                            assert_eq!(fs::read(&record).unwrap(), before);
-                        }
-
-                        std::env::set_var("WAAP_ACP_COMMAND", "agy acp");
-                        let Ok(Route::Start {
-                            session_id: routed_session,
-                            ..
-                        }) = route_prompt(root.path(), id, delivery)
-                        else {
-                            panic!(
-                                "expected ACP start route for {status:?}, {session_id:?}, {delivery:?}"
-                            );
-                        };
-                        assert_eq!(routed_session, session_id);
-                        let claimed = load_agent_metadata(root.path(), id).unwrap();
-                        assert_eq!(claimed.status, "running");
-                        assert_eq!(claimed.session_id, session_id);
-                        continue;
-                    }
-
-                    std::env::set_var("WAAP_ACP_COMMAND", "agy acp");
-                    let Err(error) = route_prompt(root.path(), id, delivery) else {
-                        panic!("unexpected ACP route for {status:?}, {session_id:?}, {delivery:?}");
-                    };
-                    let kind = if delivery == Delivery::Steer
-                        || (*status == AgentStatus::Running && delivery == Delivery::Asap)
-                    {
-                        io::ErrorKind::Unsupported
-                    } else {
-                        io::ErrorKind::InvalidInput
-                    };
-                    assert_eq!(
-                        error.kind(),
-                        kind,
-                        "{status:?}, {session_id:?}, {delivery:?}: {error}"
-                    );
-                    assert_eq!(fs::read(&record).unwrap(), before);
-                }
-            }
-        }
-        match previous {
-            Some(value) => std::env::set_var("WAAP_ACP_COMMAND", value),
-            None => std::env::remove_var("WAAP_ACP_COMMAND"),
+        let saved = Some("previous-session");
+        for (status, session, delivery, kind) in [
+            (Ready, saved, Start, InvalidInput),
+            (Ready, None, Steer, Unsupported),
+            (Running, saved, Asap, Unsupported),
+            (Running, saved, Start, InvalidInput),
+            (Completed, saved, Steer, Unsupported),
+            (Completed, None, Start, InvalidInput),
+            (Aborted, None, Asap, InvalidInput),
+            (Completed, Some("  "), Asap, InvalidInput),
+            (Aborted, Some("  "), Start, InvalidInput),
+            (Failed, saved, Start, InvalidInput),
+        ] {
+            let mut metadata = load_agent_metadata(root.path(), id).unwrap();
+            metadata.status = status.as_str().to_owned();
+            metadata.system = Some(AgentSystem::Acp);
+            metadata.session_id = session.map(str::to_owned);
+            write_agent_record(root.path(), id, &metadata).unwrap();
+            let before = fs::read(&record).unwrap();
+            let Err(error) = route_prompt(root.path(), id, delivery) else {
+                panic!("unexpected ACP route for {status:?}, {session:?}, {delivery:?}");
+            };
+            assert_eq!(error.kind(), kind, "{error}");
+            assert_eq!(fs::read(&record).unwrap(), before);
         }
     }
 

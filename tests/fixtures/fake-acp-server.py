@@ -9,7 +9,7 @@ root = Path(os.environ['FAKE_ACP_ROOT'])
 record = Path(os.environ['FAKE_ACP_RECORD'])
 mode = os.environ['FAKE_ACP_MODE']
 turn = os.environ.get('FAKE_ACP_TURN', 'new')
-session = os.environ.get('FAKE_ACP_SESSION', 'fixture-session-雪')
+session = 'fixture-session-雪'
 
 
 def log(name, value):
@@ -59,50 +59,47 @@ def text(target, kind, chunk):
     update(target, kind, {'type': 'text', 'text': chunk})
 
 
-def capabilities():
-    if mode == 'cap:omitted':
-        return None
-    if mode == 'cap:empty':
-        return {}
-    if mode == 'cap:load-only':
-        return {'loadSession': True, 'sessionCapabilities': {}}
-    if mode == 'cap:resume-null':
-        return {'sessionCapabilities': {'resume': None}}
-    if mode == 'cap:resume-false':
-        return {'sessionCapabilities': {'resume': False}}
-    if mode == 'cap:malformed':
-        return {'sessionCapabilities': {'resume': 'invalid'}}
-    return {'sessionCapabilities': {'resume': {}}}
+def get_capabilities():
+    overrides = {
+        'cap:omitted': None,
+        'cap:empty': {},
+        'cap:load-only': {'loadSession': True, 'sessionCapabilities': {}},
+        'cap:resume-null': {'sessionCapabilities': {'resume': None}},
+        'cap:resume-false': {'sessionCapabilities': {'resume': False}},
+        'cap:malformed': {'sessionCapabilities': {'resume': 'invalid'}},
+    }
+    return overrides.get(mode, {'sessionCapabilities': {'resume': {}}})
 
 
-def establish_session():
-    if turn == 'resume':
-        if mode.startswith('cap:'):
-            finish()
-            return False
-        resume = expect('session/resume')
-        assert resume['params'] == {'sessionId': session, 'cwd': os.getcwd(), 'mcpServers': []}
-        saved = record.read_text()
-        assert 'status = "running"' in saved and f'session_id = "{session}"' in saved, saved
-        if mode == 'hold-resume':
-            hang()
-        if mode == 'resume-eof':
-            return False
-        if mode == 'resume-non-object':
-            send(id=resume['id'], result=[])
-            finish()
-            return False
-        if mode == 'resume-wrong-session':
-            send(id=resume['id'], result={'sessionId': 'replacement-session'})
-            finish()
-            return False
-        text(session, 'agent_message_chunk', 'HISTORY BEFORE PROMPT')
-        send(id=resume['id'], result={'configOptions': []})
-        if mode == 'bind-failed':
-            finish()
-            return False
-        return True
+def resume_session():
+    if mode.startswith('cap:'):
+        finish()
+        return False
+    resume = expect('session/resume')
+    assert resume['params'] == {'sessionId': session, 'cwd': os.getcwd(), 'mcpServers': []}
+    saved = record.read_text()
+    assert 'status = "running"' in saved and f'session_id = "{session}"' in saved, saved
+    if mode == 'hold-resume':
+        hang()
+    if mode == 'resume-eof':
+        return False
+    if mode == 'resume-non-object':
+        send(id=resume['id'], result=[])
+        finish()
+        return False
+    if mode == 'resume-wrong-session':
+        send(id=resume['id'], result={'sessionId': 'replacement-session'})
+        finish()
+        return False
+    text(session, 'agent_message_chunk', 'HISTORY BEFORE PROMPT')
+    send(id=resume['id'], result={'configOptions': []})
+    if mode == 'bind-failed':
+        finish()
+        return False
+    return True
 
+
+def create_session():
     new = expect('session/new')
     assert new['params'] == {'cwd': os.getcwd(), 'mcpServers': []}
     if mode == 'hold-new':
@@ -129,13 +126,14 @@ def main():
         finish()
         return
     init_result = {'protocolVersion': 2 if mode == 'bad-version' else 1, 'extra': 17}
-    caps = capabilities()
+    caps = get_capabilities()
     if caps is not None:
         init_result['agentCapabilities'] = caps
     send(id=initialize['id'], result=init_result)
     if mode == 'bad-version':
         finish()
         return
+    establish_session = resume_session if turn == 'resume' else create_session
     if not establish_session():
         return
     if mode == 'blocked-prompt-write':

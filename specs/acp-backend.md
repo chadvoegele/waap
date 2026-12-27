@@ -40,10 +40,12 @@ WAAP must split the command using shell-style quoting and escaping, then execute
 ### Turns and session resume
 
 ```text
-Prompt CLI + Agent record → Turn owner → ACP client ⇄ Child server
-                               ↓              ↑           stdio
-                  Session ID, outcome,   WAAP_ACP_COMMAND
-                   and streamed output
+Prompt + record → Claim turn → Launch server → initialize
+                                                 ├─ New → session/new → Save ID ─────┐
+                                                 └─ Saved → Check resume support     │
+                                                             └─ session/resume ──────┤
+                                                                                     ↓
+                               Settle turn and reap child ← Stream output ← session/prompt
 ```
 
 1. Accept `--delivery=start` and the start path of `asap` for a `ready` ACP agent without a saved session ID, or for a `completed` or `aborted` ACP agent with a nonempty saved `session_id`. Claim `running` under the shared state lock while retaining any saved `session_id`, then launch one child in the [execution checkout root](spec.md#execution-directory). The child belongs to this invocation only.

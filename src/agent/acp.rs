@@ -61,14 +61,14 @@ pub(super) fn validate_delivery(
         )),
         (AgentStatus::Ready, _) if session_id.is_some() => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "acp: ready agent cannot have a saved session ID",
+            "acp: ready agent has a saved session ID; create a new agent for a fresh session",
         )),
         (AgentStatus::Completed | AgentStatus::Aborted, _)
             if session_id.is_some_and(|id| id.trim().is_empty()) =>
         {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "acp: saved session ID must not be empty",
+                "acp: empty saved session ID; create a new agent for a fresh session",
             ))
         }
         _ => Ok(()),
@@ -160,29 +160,19 @@ async fn establish_session(
         .map_err(|error| stage("stdio", error))?;
     let mut client = Client::new(BufReader::new(stdout), stdin, tokio::io::stdout());
     let capabilities = signals.startup("initialize", client.initialize()).await?;
-    let session_id = match saved_session {
-        Some(session_id) => {
-            if !capabilities.session_resume {
-                return Err(stage(
-                    "session/resume",
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "server does not advertise sessionCapabilities.resume",
-                    ),
-                ));
-            }
-            signals
-                .startup("session/resume", client.resume_session(session_id, cwd))
-                .await?;
-            session_id.to_owned()
-        }
-        None => {
-            signals
-                .startup("session/new", client.new_session(cwd))
-                .await?
-        }
+    let Some(session_id) = saved_session else {
+        let id = signals
+            .startup("session/new", client.new_session(cwd))
+            .await?;
+        return Ok((client, id));
     };
-    Ok((client, session_id))
+    capabilities
+        .require_resume()
+        .map_err(|error| stage("session/resume", error))?;
+    signals
+        .startup("session/resume", client.resume_session(session_id, cwd))
+        .await?;
+    Ok((client, session_id.to_owned()))
 }
 
 struct OwnerSignals {

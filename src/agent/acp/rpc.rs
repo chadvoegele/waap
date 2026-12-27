@@ -6,9 +6,18 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::RunOutcome;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ServerCapabilities {
-    pub(super) session_resume: bool,
+    session_resume: bool,
+}
+
+impl ServerCapabilities {
+    pub(super) fn require_resume(self) -> io::Result<()> {
+        if !self.session_resume {
+            return Err(io::Error::new(io::ErrorKind::Unsupported,
+                "server does not advertise sessionCapabilities.resume; create a new agent with a server that supports resume"));
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Client<R, W, O> {
@@ -43,12 +52,12 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             )));
         }
         Ok(ServerCapabilities {
-            session_resume: advertises_session_resume(&result)?,
+            session_resume: parse_session_resume(&result)?,
         })
     }
 
     pub(super) async fn new_session(&mut self, cwd: &Path) -> io::Result<String> {
-        let cwd = utf8_cwd(cwd)?;
+        let cwd = encode_cwd_as_utf8(cwd)?;
         let result = self
             .request("session/new", json!({"cwd":cwd, "mcpServers":[]}), None)
             .await?;
@@ -60,7 +69,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
     }
 
     pub(super) async fn resume_session(&mut self, session: &str, cwd: &Path) -> io::Result<()> {
-        let cwd = utf8_cwd(cwd)?;
+        let cwd = encode_cwd_as_utf8(cwd)?;
         let result = self
             .request(
                 "session/resume",
@@ -180,35 +189,27 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
     }
 }
 
-fn utf8_cwd(cwd: &Path) -> io::Result<&str> {
+fn encode_cwd_as_utf8(cwd: &Path) -> io::Result<&str> {
     cwd.to_str()
         .ok_or_else(|| invalid("checkout path is not UTF-8"))
 }
 
-fn advertises_session_resume(result: &Value) -> io::Result<bool> {
-    let Some(agent_capabilities) = non_null(result.get("agentCapabilities")) else {
-        return Ok(false);
-    };
-    let agent_capabilities = agent_capabilities
-        .as_object()
-        .ok_or_else(|| invalid("expected agentCapabilities to be an object"))?;
-    let Some(session_capabilities) = non_null(agent_capabilities.get("sessionCapabilities")) else {
-        return Ok(false);
-    };
-    let session_capabilities = session_capabilities
-        .as_object()
-        .ok_or_else(|| invalid("expected sessionCapabilities to be an object"))?;
-    match session_capabilities.get("resume") {
+fn parse_session_resume(result: &Value) -> io::Result<bool> {
+    let mut capabilities = result;
+    for key in ["agentCapabilities", "sessionCapabilities"] {
+        match &capabilities[key] {
+            Value::Null => return Ok(false),
+            object @ Value::Object(_) => capabilities = object,
+            _ => return Err(invalid(format!("expected {key} to be an object"))),
+        }
+    }
+    match capabilities.get("resume") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
         Some(Value::Object(_)) | Some(Value::Bool(true)) => Ok(true),
         Some(_) => Err(invalid(
             "expected sessionCapabilities.resume to be an object",
         )),
     }
-}
-
-fn non_null(value: Option<&Value>) -> Option<&Value> {
-    value.filter(|value| !value.is_null())
 }
 
 fn reply_to_server_request(method: &str, id: &Value) -> io::Result<Value> {
@@ -328,76 +329,40 @@ mod tests {
         assert!(error.to_string().contains("unterminated"));
     }
 
-    #[tokio::test]
-    async fn initialize_checks_advertised_session_resume_capability() {
-        for (result, expected) in [
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}),
-                true,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{"_meta":{"x":1}}}}}),
-                true,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}),
-                true,
-            ),
-            (json!({"protocolVersion":1}), false),
-            (json!({"protocolVersion":1,"agentCapabilities":null}), false),
-            (json!({"protocolVersion":1,"agentCapabilities":{}}), false),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-                false,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":null}}),
-                false,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{}}}),
-                false,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"load":{},"fork":{}}}}),
-                false,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":null}}}),
-                false,
-            ),
-            (
-                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":false}}}),
-                false,
-            ),
+    #[test]
+    fn parse_resume_support_from_session_capabilities() {
+        for (resume, expected) in [
+            (json!({}), true),
+            (json!({"_meta":{"x":1}}), true),
+            (json!(true), true),
+            (json!(false), false),
+            (Value::Null, false),
         ] {
-            let input = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"result":result}));
-            let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
-            assert_eq!(
-                client.initialize().await.unwrap(),
-                ServerCapabilities {
-                    session_resume: expected,
-                },
-                "{result}"
-            );
+            let result = json!({"agentCapabilities":{"sessionCapabilities":{"resume":resume}}});
+            assert_eq!(parse_session_resume(&result).unwrap(), expected, "{result}");
         }
-
-        for invalid_result in [
-            json!({"protocolVersion":1,"agentCapabilities":[]}),
-            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":"bad"}}),
-            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":"yes"}}}),
-            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":[]}}}),
+        for capabilities in [
+            Value::Null,
+            json!({}),
+            json!({"sessionCapabilities":null}),
+            json!({"loadSession":true,"sessionCapabilities":{"load":{}}}),
         ] {
-            let input = format!(
-                "{}\n",
-                json!({"jsonrpc":"2.0","id":1,"result":invalid_result})
-            );
-            let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
-            let error = client.initialize().await.unwrap_err();
+            assert!(!parse_session_resume(&json!({"agentCapabilities": capabilities})).unwrap());
+        }
+    }
+
+    #[test]
+    fn reject_malformed_resume_capabilities() {
+        for capabilities in [
+            json!([]),
+            json!({"sessionCapabilities":"bad"}),
+            json!({"sessionCapabilities":{"resume":"yes"}}),
+            json!({"sessionCapabilities":{"resume":[]}}),
+        ] {
+            let result = json!({"agentCapabilities":capabilities});
             assert_eq!(
-                error.kind(),
-                io::ErrorKind::InvalidData,
-                "{invalid_result}: {error}"
+                parse_session_resume(&result).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
             );
         }
     }
@@ -439,7 +404,10 @@ mod tests {
                 })
             );
         }
+    }
 
+    #[tokio::test]
+    async fn reject_invalid_resume_responses() {
         for bad_result in [
             json!(null),
             json!([]),

@@ -35,8 +35,6 @@ mod stop;
 mod unsupported_commands;
 
 #[cfg(test)]
-static ACP_ENV_LOCK: Mutex<()> = Mutex::new(());
-#[cfg(test)]
 static OPENCODE_ENV_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 static CODEX_ENV_LOCK: Mutex<()> = Mutex::new(());
