@@ -52,7 +52,7 @@ fn route_prompt(root: &Path, id: &str, delivery: Delivery) -> io::Result<Route> 
     let mut metadata = load_agent_metadata(root, id)?;
     let status = AgentStatus::parse(&metadata.status).expect("validated status");
     if let Some(system) = &metadata.system {
-        system.validate_delivery(status, metadata.session_id.is_some(), delivery)?;
+        system.validate_delivery(status, metadata.session_id.as_deref(), delivery)?;
     }
     if status == AgentStatus::Running && delivery != Delivery::Start {
         return Ok(Route::Steer);
@@ -339,7 +339,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::{fs, io};
 
-    use clap::ValueEnum;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -414,38 +413,39 @@ mod tests {
     }
 
     #[test]
-    fn acp_delivery_rejections_leave_the_record_unchanged() {
+    fn reject_invalid_acp_turns_without_claiming_the_record() {
+        use io::ErrorKind::{InvalidInput, Unsupported};
+        use AgentStatus::{Aborted, Completed, Failed, Ready, Running};
+        use Delivery::{Asap, Start, Steer};
+
         let root = tempdir().unwrap();
         init_repo_with_commit(root.path());
         let id = "aa-acp";
         let record = seed_agent_record(root.path(), id, "ready");
-        for status in AgentStatus::value_variants() {
-            for session_id in [None, Some("previous-session".to_owned())] {
-                let mut metadata = load_agent_metadata(root.path(), id).unwrap();
-                metadata.status = status.as_str().to_owned();
-                metadata.system = Some(AgentSystem::Acp);
-                metadata.session_id = session_id.clone();
-                write_agent_record(root.path(), id, &metadata).unwrap();
-                let before = fs::read(&record).unwrap();
-                for delivery in [Delivery::Steer, Delivery::Asap, Delivery::Start] {
-                    if *status == AgentStatus::Ready
-                        && session_id.is_none()
-                        && delivery != Delivery::Steer
-                    {
-                        continue;
-                    }
-                    let Err(error) = route_prompt(root.path(), id, delivery) else {
-                        panic!("unexpected ACP route for {status:?}, {session_id:?}, {delivery:?}");
-                    };
-                    let kind = if *status == AgentStatus::Running && delivery == Delivery::Start {
-                        io::ErrorKind::InvalidInput
-                    } else {
-                        io::ErrorKind::Unsupported
-                    };
-                    assert_eq!(error.kind(), kind);
-                    assert_eq!(fs::read(&record).unwrap(), before);
-                }
-            }
+        let saved = Some("previous-session");
+        for (status, session, delivery, kind) in [
+            (Ready, saved, Start, InvalidInput),
+            (Ready, None, Steer, Unsupported),
+            (Running, saved, Asap, Unsupported),
+            (Running, saved, Start, InvalidInput),
+            (Completed, saved, Steer, Unsupported),
+            (Completed, None, Start, InvalidInput),
+            (Aborted, None, Asap, InvalidInput),
+            (Completed, Some("  "), Asap, InvalidInput),
+            (Aborted, Some("  "), Start, InvalidInput),
+            (Failed, saved, Start, InvalidInput),
+        ] {
+            let mut metadata = load_agent_metadata(root.path(), id).unwrap();
+            metadata.status = status.as_str().to_owned();
+            metadata.system = Some(AgentSystem::Acp);
+            metadata.session_id = session.map(str::to_owned);
+            write_agent_record(root.path(), id, &metadata).unwrap();
+            let before = fs::read(&record).unwrap();
+            let Err(error) = route_prompt(root.path(), id, delivery) else {
+                panic!("unexpected ACP route for {status:?}, {session:?}, {delivery:?}");
+            };
+            assert_eq!(error.kind(), kind, "{error}");
+            assert_eq!(fs::read(&record).unwrap(), before);
         }
     }
 

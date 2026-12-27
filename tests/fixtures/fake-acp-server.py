@@ -8,6 +8,7 @@ import time
 root = Path(os.environ['FAKE_ACP_ROOT'])
 record = Path(os.environ['FAKE_ACP_RECORD'])
 mode = os.environ['FAKE_ACP_MODE']
+turn = os.environ.get('FAKE_ACP_TURN', 'new')
 session = 'fixture-session-雪'
 
 
@@ -58,23 +59,47 @@ def text(target, kind, chunk):
     update(target, kind, {'type': 'text', 'text': chunk})
 
 
-def main():
-    log('launches', {'pid': os.getpid(), 'cwd': os.getcwd(), 'args': sys.argv[1:],
-                    'inherited': os.environ.get('FAKE_ACP_INHERITED')})
-    print('fixture stderr marker', file=sys.stderr, flush=True)
-    initialize = expect('initialize')
-    assert initialize['params'] == {'protocolVersion': 1, 'clientCapabilities': {}}
-    if mode == 'hold-initialize':
+def get_capabilities():
+    overrides = {
+        'cap:omitted': None,
+        'cap:empty': {},
+        'cap:load-only': {'loadSession': True, 'sessionCapabilities': {}},
+        'cap:resume-null': {'sessionCapabilities': {'resume': None}},
+        'cap:resume-false': {'sessionCapabilities': {'resume': False}},
+        'cap:malformed': {'sessionCapabilities': {'resume': 'invalid'}},
+    }
+    return overrides.get(mode, {'sessionCapabilities': {'resume': {}}})
+
+
+def resume_session():
+    if mode.startswith('cap:'):
+        finish()
+        return False
+    resume = expect('session/resume')
+    assert resume['params'] == {'sessionId': session, 'cwd': os.getcwd(), 'mcpServers': []}
+    saved = record.read_text()
+    assert 'status = "running"' in saved and f'session_id = "{session}"' in saved, saved
+    if mode == 'hold-resume':
         hang()
-    if mode == 'malformed':
-        print('private non-JSON stdout', flush=True)
+    if mode == 'resume-eof':
+        return False
+    if mode == 'resume-non-object':
+        send(id=resume['id'], result=[])
         finish()
-        return
-    send(id=initialize['id'], result={'protocolVersion': 2 if mode == 'bad-version' else 1,
-                                    'agentCapabilities': {}, 'extra': 17})
-    if mode == 'bad-version':
+        return False
+    if mode == 'resume-wrong-session':
+        send(id=resume['id'], result={'sessionId': 'replacement-session'})
         finish()
-        return
+        return False
+    text(session, 'agent_message_chunk', 'HISTORY BEFORE PROMPT')
+    send(id=resume['id'], result={'configOptions': []})
+    if mode == 'bind-failed':
+        finish()
+        return False
+    return True
+
+
+def create_session():
     new = expect('session/new')
     assert new['params'] == {'cwd': os.getcwd(), 'mcpServers': []}
     if mode == 'hold-new':
@@ -84,6 +109,32 @@ def main():
     send(id=new['id'], result={} if mode == 'no-session' else {'sessionId': session})
     if mode in ('publication-failed', 'bind-failed', 'no-session'):
         finish()
+        return False
+    return True
+
+
+def main():
+    log('launches', {'pid': os.getpid(), 'cwd': os.getcwd(), 'args': sys.argv[1:],
+                     'inherited': os.environ.get('FAKE_ACP_INHERITED')})
+    print('fixture stderr marker', file=sys.stderr, flush=True)
+    initialize = expect('initialize')
+    assert initialize['params'] == {'protocolVersion': 1, 'clientCapabilities': {}}
+    if mode == 'hold-initialize':
+        hang()
+    if mode == 'malformed':
+        print('private non-JSON stdout', flush=True)
+        finish()
+        return
+    init_result = {'protocolVersion': 2 if mode == 'bad-version' else 1, 'extra': 17}
+    caps = get_capabilities()
+    if caps is not None:
+        init_result['agentCapabilities'] = caps
+    send(id=initialize['id'], result=init_result)
+    if mode == 'bad-version':
+        finish()
+        return
+    establish_session = resume_session if turn == 'resume' else create_session
+    if not establish_session():
         return
     if mode == 'blocked-prompt-write':
         if select.select([sys.stdin], [], [], 10)[0]:

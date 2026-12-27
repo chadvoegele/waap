@@ -214,7 +214,7 @@ See [Pi agent system](pi-agent-system.md).
 
 ### acp
 
-See [ACP backend](acp-backend.md) for local stdio servers and `WAAP_ACP_COMMAND`. ACP agents support one turn; create a fresh agent for each prompt.
+See [ACP backend](acp-backend.md) for local stdio servers and `WAAP_ACP_COMMAND`. Completed or aborted ACP agents with a saved session ID resume via `session/resume` when the server advertises `sessionCapabilities.resume`.
 
 ### opencode
 

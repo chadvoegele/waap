@@ -105,11 +105,21 @@ impl Project {
     }
 
     fn launch(&self, mode: &str, cwd: &Path, task: &str, delivery: &str) -> Owner {
+        self.launch_turn("new", mode, cwd, task, delivery)
+    }
+
+    fn launch_resume(&self, mode: &str, cwd: &Path, task: &str, delivery: &str) -> Owner {
+        self.launch_turn("resume", mode, cwd, task, delivery)
+    }
+
+    fn launch_turn(&self, turn: &str, mode: &str, cwd: &Path, task: &str, delivery: &str) -> Owner {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-acp-server.py");
         let script = self.file("script with spaces.py");
         fs::copy(fixture, &script).unwrap();
         fs::write(self.file("task"), task).unwrap();
+        let _ = fs::remove_file(self.file("closed"));
+        let _ = fs::remove_file(self.file("release"));
         let launch = format!(
             r#"python3 '{}' quoted\ words '' $HOME ; * $(id)"#,
             script.display()
@@ -120,6 +130,7 @@ impl Project {
             .env("WAAP_ACP_COMMAND", launch)
             .env("FAKE_ACP_ROOT", self.scratch.path())
             .env("FAKE_ACP_MODE", mode)
+            .env("FAKE_ACP_TURN", turn)
             .env("FAKE_ACP_RECORD", self.record())
             .env("FAKE_ACP_INHERITED", "kept")
             .args(["agent", "prompt", "--agent-id", ID, "--delivery", delivery])
@@ -139,13 +150,17 @@ impl Project {
     }
 
     fn assert_cleaned_up(&self) {
+        self.assert_launches_cleaned_up(1);
+    }
+
+    fn assert_launches_cleaned_up(&self, expected_launches: usize) {
         assert!(!self.socket().exists());
         let launches = read_json_lines(&self.file("launches"));
-        assert_eq!(launches.len(), 1);
+        assert_eq!(launches.len(), expected_launches);
         #[cfg(target_os = "linux")]
-        assert!(!Path::new("/proc")
-            .join(launches[0]["pid"].to_string())
-            .exists());
+        for launch in launches {
+            assert!(!Path::new("/proc").join(launch["pid"].to_string()).exists());
+        }
     }
 }
 
@@ -236,6 +251,32 @@ fn assert_rejected(output: Output, detail: &str) {
     );
 }
 
+fn assert_invalid_commands_rejected(project: &Project) {
+    let before = fs::read(project.record()).unwrap();
+    let nonunicode = OsString::from_vec(vec![0xff]);
+    for value in [
+        None,
+        Some(OsStr::new(" \t")),
+        Some(OsStr::new("agy 'acp")),
+        Some(OsStr::new("'' acp")),
+        Some(nonunicode.as_os_str()),
+    ] {
+        let mut command = project.cli();
+        if let Some(value) = value {
+            command.env("WAAP_ACP_COMMAND", value);
+        }
+        assert_rejected(
+            command
+                .args(["agent", "prompt", "--agent-id", ID, "--text=test"])
+                .output()
+                .unwrap(),
+            "set WAAP_ACP_COMMAND",
+        );
+        assert_eq!(fs::read(project.record()).unwrap(), before);
+        assert!(!project.socket().exists());
+    }
+}
+
 #[test]
 fn registration_and_invalid_commands_do_not_launch_or_claim() {
     let project = Project::new();
@@ -270,29 +311,7 @@ fn registration_and_invalid_commands_do_not_launch_or_claim() {
         "only supported with --system claude, codex, or pi",
     );
 
-    let before = fs::read(project.record()).unwrap();
-    let nonunicode = OsString::from_vec(vec![0xff]);
-    for value in [
-        None,
-        Some(OsStr::new(" \t")),
-        Some(OsStr::new("agy 'acp")),
-        Some(OsStr::new("'' acp")),
-        Some(nonunicode.as_os_str()),
-    ] {
-        let mut command = project.cli();
-        if let Some(value) = value {
-            command.env("WAAP_ACP_COMMAND", value);
-        }
-        assert_rejected(
-            command
-                .args(["agent", "prompt", "--agent-id", ID, "--text=test"])
-                .output()
-                .unwrap(),
-            "set WAAP_ACP_COMMAND",
-        );
-        assert_eq!(fs::read(project.record()).unwrap(), before);
-        assert!(!project.socket().exists());
-    }
+    assert_invalid_commands_rejected(&project);
 
     let pi = assert_ok(
         project
@@ -314,6 +333,21 @@ fn registration_and_invalid_commands_do_not_launch_or_claim() {
             .unwrap(),
     );
     project.assert_record("aborted", None);
+    let aborted_before = fs::read(project.record()).unwrap();
+    assert_rejected(
+        project
+            .cli()
+            .env(
+                "WAAP_ACP_COMMAND",
+                format!("touch '{}'", sentinel.display()),
+            )
+            .args(["agent", "prompt", "--agent-id", ID, "--text=follow-up"])
+            .output()
+            .unwrap(),
+        "has no saved session to resume",
+    );
+    assert_eq!(fs::read(project.record()).unwrap(), aborted_before);
+    assert!(!sentinel.exists());
     assert!(!project.file("launches").exists());
 }
 
@@ -397,19 +431,247 @@ fn streams_matching_text_before_settlement_from_the_invoking_checkout() {
         if mode == "completed" {
             assert!(project.file("closed").exists());
         }
-        let before = fs::read(project.record()).unwrap();
-        assert_rejected(
-            project
-                .cli()
-                .args(["agent", "prompt", "--agent-id", ID, "--text=follow-up"])
-                .output()
-                .unwrap(),
-            "create a fresh ACP agent",
-        );
-        assert_eq!(fs::read(project.record()).unwrap(), before);
+        assert_invalid_commands_rejected(&project);
         assert_eq!(project.received(), frames);
         project.assert_cleaned_up();
     }
+}
+
+fn finish_streamed_turn(project: &Project, owner: Owner, expected_status: &str) {
+    wait_for("streamed output", || owner.stdout().ends_with(STREAMED));
+    project.assert_record("running", Some(SESSION));
+    assert_active_rejections(project);
+    fs::write(project.file("release"), "").unwrap();
+    let (exit, stdout, stderr) = owner.finish();
+    assert!(exit.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(!stdout.contains("HISTORY BEFORE PROMPT"), "{stdout}");
+    project.assert_record(expected_status, Some(SESSION));
+}
+
+fn assert_turn_requests(project: &Project, method: &str, task: &str) {
+    let frames = project.received();
+    let methods: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| frame["method"].as_str())
+        .collect();
+    assert_eq!(methods, ["initialize", method, "session/prompt"]);
+    let prompt = frames
+        .iter()
+        .find(|frame| frame["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(
+        prompt["params"],
+        json!({"sessionId":SESSION,"prompt":[{"type":"text","text":task}]})
+    );
+}
+
+#[test]
+fn resume_completed_session_in_another_worktree() {
+    let project = Project::new();
+    project.register();
+    let first = project.launch("completed", &project.repo, TASK, "start");
+    finish_streamed_turn(&project, first, "completed");
+    assert_turn_requests(&project, "session/new", TASK);
+    fs::remove_file(project.file("received")).unwrap();
+
+    let worktree = project.file("resume-worktree");
+    common::git(
+        &project.repo,
+        &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+    );
+    let subdir = worktree.join("nested");
+    fs::create_dir(&subdir).unwrap();
+    let followup = "  # Follow-up 雪\n\n`$HOME` 'literal'\n";
+    let second = project.launch_resume("cancelled", &subdir, followup, "asap");
+    finish_streamed_turn(&project, second, "aborted");
+    assert_turn_requests(&project, "session/resume", followup);
+    let launches = read_json_lines(&project.file("launches"));
+    assert_eq!(
+        launches.last().unwrap()["cwd"],
+        json!(worktree.canonicalize().unwrap())
+    );
+    project.assert_launches_cleaned_up(2);
+}
+
+#[test]
+fn resume_aborted_session_after_interrupt() {
+    let project = prepare_resume("aborted");
+    let owner = project.launch_resume("hold-prompt", &project.repo, TASK, "start");
+    wait_for("resumed turn streamed output", || {
+        owner.stdout().ends_with(STREAMED)
+    });
+    owner.signal(libc::SIGINT);
+    let (exit, stdout, stderr) = owner.finish();
+    assert!(exit.success(), "stdout: {stdout}\nstderr: {stderr}");
+    project.assert_record("aborted", Some(SESSION));
+    assert_turn_requests(&project, "session/resume", TASK);
+    fs::remove_file(project.file("received")).unwrap();
+
+    let followup = "Follow-up after signal abort";
+    let resumed = project.launch_resume("completed", &project.repo, followup, "asap");
+    finish_streamed_turn(&project, resumed, "completed");
+    assert_turn_requests(&project, "session/resume", followup);
+    assert!(project.file("closed").exists());
+    project.assert_launches_cleaned_up(2);
+}
+
+#[test]
+fn reject_servers_without_resume_support() {
+    for mode in [
+        "cap:omitted",
+        "cap:empty",
+        "cap:load-only",
+        "cap:resume-null",
+        "cap:resume-false",
+    ] {
+        assert_resume_failure(
+            mode,
+            "session/resume",
+            "does not advertise sessionCapabilities.resume",
+            1,
+        );
+    }
+}
+
+#[test]
+fn retain_session_on_protocol_failure() {
+    for (mode, stage, detail, count) in [
+        (
+            "cap:malformed",
+            "initialize",
+            "expected sessionCapabilities.resume to be an object",
+            1,
+        ),
+        ("error:session/resume", "session/resume", "error -32001", 2),
+        ("resume-eof", "session/resume", "closed before response", 2),
+        (
+            "resume-non-object",
+            "session/resume",
+            "expected a JSON object from session/resume",
+            2,
+        ),
+        (
+            "resume-wrong-session",
+            "session/resume",
+            "different sessionId from session/resume",
+            2,
+        ),
+        ("error:session/prompt", "session/prompt", "error -32001", 3),
+    ] {
+        assert_resume_failure(mode, stage, detail, count);
+    }
+}
+
+fn assert_resume_failure(mode: &str, stage: &str, detail: &str, count: usize) {
+    let project = prepare_resume("completed");
+    let (exit, _, stderr) = project
+        .launch_resume(mode, &project.repo, TASK, "start")
+        .finish();
+    assert!(
+        !exit.success() && stderr.contains(&format!("acp {stage}:")) && stderr.contains(detail),
+        "{mode}: {stderr}"
+    );
+    assert!(!stderr.contains("private"), "{mode}: {stderr}");
+    project.assert_record("failed", Some(SESSION));
+    let frames = project.received();
+    assert_eq!(frames.len(), count, "{mode}: {frames:?}");
+    assert!(!frames
+        .iter()
+        .any(|frame| frame["method"] == "session/new" || frame["method"] == "session/load"));
+    if mode != "resume-eof" && mode != "error:session/prompt" {
+        assert!(project.file("closed").exists(), "{mode}");
+    }
+    project.assert_cleaned_up();
+}
+
+#[test]
+fn reject_retry_after_failed_resume() {
+    let project = prepare_resume("failed");
+    let failed_before = fs::read(project.record()).unwrap();
+    assert_rejected(
+        project
+            .cli()
+            .env("WAAP_ACP_COMMAND", "agy acp")
+            .args(["agent", "prompt", "--agent-id", ID, "--text=retry"])
+            .output()
+            .unwrap(),
+        "failed -> running",
+    );
+    assert_eq!(fs::read(project.record()).unwrap(), failed_before);
+}
+
+#[test]
+fn retain_session_on_resume_bind_failure() {
+    let project = prepare_resume("aborted");
+    let socket = project.socket();
+    for directory in [
+        socket.parent().unwrap().parent().unwrap(),
+        socket.parent().unwrap(),
+    ] {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(&socket, "existing endpoint").unwrap();
+    let (exit, _, stderr) = project
+        .launch_resume("bind-failed", &project.repo, TASK, "asap")
+        .finish();
+    assert!(!exit.success() && stderr.contains("failed to bind control socket"));
+    project.assert_record("failed", Some(SESSION));
+    assert_eq!(project.received().len(), 2);
+    assert!(project.file("closed").exists());
+    fs::remove_file(socket).unwrap();
+    project.assert_cleaned_up();
+}
+
+#[test]
+fn retain_session_on_interrupted_resume() {
+    let project = prepare_resume("completed");
+    let owner = project.launch_resume("hold-resume", &project.repo, TASK, "start");
+    wait_for("session/resume received", || {
+        fs::read_to_string(project.file("received"))
+            .is_ok_and(|frames| frames.matches('\n').count() == 2)
+    });
+    project.assert_record("running", Some(SESSION));
+    owner.signal(libc::SIGTERM);
+    let (exit, _, stderr) = owner.finish();
+    assert!(!exit.success());
+    assert!(
+        stderr.contains("acp session/resume: startup interrupted"),
+        "{stderr}"
+    );
+    project.assert_record("failed", Some(SESSION));
+    assert_eq!(project.received().len(), 2);
+    project.assert_cleaned_up();
+}
+
+#[test]
+fn retain_session_on_resume_spawn_failure() {
+    let project = prepare_resume("completed");
+    let output = project
+        .cli()
+        .env(
+            "WAAP_ACP_COMMAND",
+            format!("'{}'", project.file("missing").display()),
+        )
+        .args(["agent", "prompt", "--agent-id", ID, "--text=follow-up"])
+        .output()
+        .unwrap();
+    assert_rejected(output, "check that WAAP_ACP_COMMAND names an executable");
+    project.assert_record("failed", Some(SESSION));
+    assert!(!project.socket().exists());
+}
+
+fn prepare_resume(status: &str) -> Project {
+    let project = Project::new();
+    project.register();
+    let session = SESSION;
+    let contents = fs::read_to_string(project.record()).unwrap().replace(
+        "status = \"ready\"\n",
+        &format!("status = \"{status}\"\nsession_id = \"{session}\"\n"),
+    );
+    fs::write(project.record(), contents).unwrap();
+    project.assert_record(status, Some(session));
+    project
 }
 
 fn assert_active_rejections(project: &Project) {

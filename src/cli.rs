@@ -90,7 +90,7 @@ pub(crate) enum AgentCommand {
     },
     #[command(
         about = "Start a turn or steer a running agent. Reads redirected stdin unless --text is supplied",
-        after_help = "Claude and Pi can resume completed or aborted agents with a saved session ID.\nClaude, Codex, and Pi support steering.\nClaude steering may interrupt the current model turn and continue in the same session."
+        after_help = "ACP, Claude, and Pi can resume completed or aborted agents with a saved session ID.\nACP resume requires the server to advertise sessionCapabilities.resume.\nClaude, Codex, and Pi support steering.\nClaude steering may interrupt the current model turn and continue in the same session."
     )]
     Prompt {
         #[arg(long)]
@@ -199,7 +199,8 @@ mod tests {
         for detail in [
             "[default: asap]",
             "Steer if running; otherwise attempt to start",
-            "Claude and Pi can resume completed or aborted agents",
+            "ACP, Claude, and Pi can resume completed or aborted agents",
+            "ACP resume requires the server to advertise sessionCapabilities.resume",
             "Claude, Codex, and Pi support steering",
             "Claude steering may interrupt the current model turn",
         ] {

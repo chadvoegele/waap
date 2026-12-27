@@ -51,19 +51,28 @@ fn command_error() -> io::Error {
 
 pub(super) fn validate_delivery(
     status: AgentStatus,
-    has_session: bool,
+    session_id: Option<&str>,
     delivery: Delivery,
 ) -> io::Result<()> {
-    let message = match (status, delivery) {
-        (_, Delivery::Steer) | (AgentStatus::Running, Delivery::Asap) => {
-            "acp: steering is not supported"
+    match (status, delivery) {
+        (_, Delivery::Steer) | (AgentStatus::Running, Delivery::Asap) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "acp: steering is not supported",
+        )),
+        (AgentStatus::Ready, _) if session_id.is_some() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "acp: ready agent has a saved session ID; create a new agent for a fresh session",
+        )),
+        (AgentStatus::Completed | AgentStatus::Aborted, _)
+            if session_id.is_some_and(|id| id.trim().is_empty()) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "acp: empty saved session ID; create a new agent for a fresh session",
+            ))
         }
-        // Let the shared transition reject a competing explicit start.
-        (AgentStatus::Running, Delivery::Start) => return Ok(()),
-        (AgentStatus::Ready, _) if !has_session => return Ok(()),
-        _ => "acp: only the first turn is supported; create a fresh ACP agent",
-    };
-    Err(io::Error::new(io::ErrorKind::Unsupported, message))
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn active_stop_unsupported() -> io::Error {
@@ -92,6 +101,7 @@ impl AcpBackend {
     pub(super) async fn start(
         &mut self,
         context: StartContext<'_>,
+        saved_session: Option<&str>,
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
         let mut signals =
@@ -109,11 +119,17 @@ impl AcpBackend {
                 format!("acp spawn: {error}; check that WAAP_ACP_COMMAND names an executable"),
             )
         })?;
-        let (client, session_id) =
-            match establish_session(&mut process, &mut signals, context.repository_root).await {
-                Ok(session) => session,
-                Err(error) => return collapse_errors(Err(error), reap(&mut process).await),
-            };
+        let (client, session_id) = match establish_session(
+            &mut process,
+            &mut signals,
+            context.repository_root,
+            saved_session,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => return collapse_errors(Err(error), reap(&mut process).await),
+        };
         Ok(AgentSessionRun::new(
             session_id.clone(),
             Runner::Acp(Box::new(AcpRunner {
@@ -134,6 +150,7 @@ async fn establish_session(
     process: &mut AgentProcess,
     signals: &mut OwnerSignals,
     cwd: &Path,
+    saved_session: Option<&str>,
 ) -> io::Result<(StdioClient, String)> {
     let stdin = process
         .take_stdin()
@@ -142,11 +159,20 @@ async fn establish_session(
         .take_stdout()
         .map_err(|error| stage("stdio", error))?;
     let mut client = Client::new(BufReader::new(stdout), stdin, tokio::io::stdout());
-    signals.startup("initialize", client.initialize()).await?;
-    let session_id = signals
-        .startup("session/new", client.new_session(cwd))
+    let capabilities = signals.startup("initialize", client.initialize()).await?;
+    let Some(session_id) = saved_session else {
+        let id = signals
+            .startup("session/new", client.new_session(cwd))
+            .await?;
+        return Ok((client, id));
+    };
+    capabilities
+        .require_resume()
+        .map_err(|error| stage("session/resume", error))?;
+    signals
+        .startup("session/resume", client.resume_session(session_id, cwd))
         .await?;
-    Ok((client, session_id))
+    Ok((client, session_id.to_owned()))
 }
 
 struct OwnerSignals {
