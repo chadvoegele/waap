@@ -62,7 +62,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         options: &AgentRunOptions,
     ) -> io::Result<String> {
         let cwd = encode_cwd_as_utf8(cwd)?;
-        let mut result = self
+        let result = self
             .request("session/new", json!({"cwd":cwd, "mcpServers":[]}), None)
             .await?;
         let session_id = result["sessionId"]
@@ -70,8 +70,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| invalid("expected a nonempty sessionId"))?
             .to_owned();
-        let config_options = result.get_mut("configOptions").map(Value::take);
-        self.apply_config_options(&session_id, config_options, options)
+        self.apply_config_options(&session_id, result, options)
             .await?;
         Ok(session_id)
     }
@@ -83,17 +82,17 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         options: &AgentRunOptions,
     ) -> io::Result<()> {
         let cwd = encode_cwd_as_utf8(cwd)?;
-        let mut result = self
+        let result = self
             .request(
                 "session/resume",
                 json!({"sessionId":session, "cwd":cwd, "mcpServers":[]}),
                 None,
             )
             .await?;
-        let result = result
-            .as_object_mut()
+        let object = result
+            .as_object()
             .ok_or_else(|| invalid("expected a JSON object from session/resume"))?;
-        if result
+        if object
             .get("sessionId")
             .is_some_and(|returned| returned.as_str() != Some(session))
         {
@@ -101,15 +100,13 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
                 "server returned a different sessionId from session/resume",
             ));
         }
-        let config_options = result.remove("configOptions");
-        self.apply_config_options(session, config_options, options)
-            .await
+        self.apply_config_options(session, result, options).await
     }
 
     async fn apply_config_options(
         &mut self,
         session: &str,
-        initial: Option<Value>,
+        response: Value,
         options: &AgentRunOptions,
     ) -> io::Result<()> {
         let requested = [
@@ -121,7 +118,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         if requested.iter().all(Option::is_none) {
             return Ok(());
         }
-        self.set_and_verify_config_options(session, initial, requested)
+        self.set_and_verify_config_options(session, response, requested)
             .await
             .map_err(|error| {
                 io::Error::new(error.kind(), format!("session/set_config_option: {error}"))
@@ -131,43 +128,35 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
     async fn set_and_verify_config_options(
         &mut self,
         session: &str,
-        mut config_options: Option<Value>,
+        mut response: Value,
         requested: [Option<(&str, &str)>; 2],
     ) -> io::Result<()> {
         for (category, value) in requested.into_iter().flatten() {
-            let (id, current) = find_select_option(config_options.as_ref(), category)?;
-            if current != value {
-                let id = id.to_owned();
-                config_options = Some(self.set_config_option(session, &id, value).await?);
-                verify_config_option(config_options.as_ref(), category, value)?;
+            let id = find_select_option(&response["configOptions"], category)?
+                .0
+                .to_owned();
+            response = self
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId":session, "configId":id, "value":value}),
+                    None,
+                )
+                .await?;
+            if !response.is_object() || !response["configOptions"].is_array() {
+                return Err(invalid(
+                    "expected configOptions array from session/set_config_option",
+                ));
             }
         }
         for (category, value) in requested.into_iter().flatten() {
-            verify_config_option(config_options.as_ref(), category, value)?;
+            let (_, current) = find_select_option(&response["configOptions"], category)?;
+            if current != value {
+                return Err(invalid(format!(
+                    "server did not apply {category} value {value:?}"
+                )));
+            }
         }
         Ok(())
-    }
-
-    async fn set_config_option(
-        &mut self,
-        session: &str,
-        config_id: &str,
-        value: &str,
-    ) -> io::Result<Value> {
-        let mut result = self
-            .request(
-                "session/set_config_option",
-                json!({"sessionId":session, "configId":config_id, "value":value}),
-                None,
-            )
-            .await?;
-        let result = result
-            .as_object_mut()
-            .ok_or_else(|| invalid("expected a JSON object from session/set_config_option"))?;
-        result
-            .remove("configOptions")
-            .filter(Value::is_array)
-            .ok_or_else(|| invalid("expected configOptions array from session/set_config_option"))
     }
 
     pub(super) async fn prompt(&mut self, session: &str, text: &str) -> io::Result<RunOutcome> {
@@ -346,34 +335,19 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn find_select_option<'a>(
-    config_options: Option<&'a Value>,
+    config_options: &'a Value,
     category: &str,
 ) -> io::Result<(&'a str, &'a str)> {
-    let Some(options) = config_options.filter(|value| !value.is_null()) else {
+    if config_options.is_null() {
         return Err(unsupported_config_category(category));
-    };
-    let entries = options
+    }
+    let entries = config_options
         .as_array()
         .ok_or_else(|| invalid("expected configOptions to be an array"))?;
     let mut found = None;
     for entry in entries {
-        let object = entry
-            .as_object()
-            .ok_or_else(|| invalid("expected each configOptions entry to be an object"))?;
-        let Some(entry_category) = object.get("category").filter(|value| !value.is_null()) else {
-            continue;
-        };
-        let entry_category = entry_category
-            .as_str()
-            .ok_or_else(|| invalid("expected configOptions category to be a string"))?;
-        if entry_category != category {
-            continue;
-        }
-        let kind = object
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("expected configOptions type to be a string"))?;
-        if kind != "select" {
+        if entry["category"].as_str() != Some(category) || entry["type"].as_str() != Some("select")
+        {
             continue;
         }
         if found.is_some() {
@@ -381,32 +355,16 @@ fn find_select_option<'a>(
                 "server advertised multiple {category} configOptions"
             )));
         }
-        let id = object
-            .get("id")
-            .and_then(Value::as_str)
+        let id = entry["id"]
+            .as_str()
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| invalid("expected a nonempty configOptions id"))?;
-        let current = object
-            .get("currentValue")
-            .and_then(Value::as_str)
+        let current = entry["currentValue"]
+            .as_str()
             .ok_or_else(|| invalid("expected configOptions currentValue to be a string"))?;
         found = Some((id, current));
     }
     found.ok_or_else(|| unsupported_config_category(category))
-}
-
-fn verify_config_option(
-    config_options: Option<&Value>,
-    category: &str,
-    expected: &str,
-) -> io::Result<()> {
-    let (_, current) = find_select_option(config_options, category)?;
-    if current != expected {
-        return Err(invalid(format!(
-            "server did not apply {category} value {expected:?}"
-        )));
-    }
-    Ok(())
 }
 
 fn unsupported_config_category(category: &str) -> io::Error {
@@ -594,34 +552,30 @@ mod tests {
         ]);
 
         assert_eq!(
-            find_select_option(Some(&options), "model").unwrap(),
+            find_select_option(&options, "model").unwrap(),
             ("selected_model", "gemini-4-flash")
         );
         assert_eq!(
-            find_select_option(Some(&options), "thought_level").unwrap(),
+            find_select_option(&options, "thought_level").unwrap(),
             ("thinking", "medium")
         );
 
         for missing in [
-            None,
-            Some(Value::Null),
-            Some(json!([])),
-            Some(json!([{"id":"mode","category":"mode","type":"select","currentValue":"a"}])),
-            Some(json!([{"id":"m","category":"model","type":"boolean","currentValue":true}])),
+            Value::Null,
+            json!([]),
+            json!([{"id":"mode","category":"mode","type":"select","currentValue":"a"}]),
+            json!([{"id":"m","category":"model","type":"boolean","currentValue":true}]),
         ] {
-            let error = find_select_option(missing.as_ref(), "model").unwrap_err();
+            let error = find_select_option(&missing, "model").unwrap_err();
             assert_eq!(
                 error.kind(),
                 io::ErrorKind::Unsupported,
-                "{missing:?}: {error}"
+                "{missing}: {error}"
             );
         }
 
         for malformed in [
             json!("bad"),
-            json!([123]),
-            json!([{"category":1,"type":"select"}]),
-            json!([{"category":"model","type":1}]),
             json!([
                 {"id":"m1","category":"model","type":"select","currentValue":"a"},
                 {"id":"m2","category":"model","type":"select","currentValue":"a"}
@@ -629,7 +583,7 @@ mod tests {
             json!([{"id":" ","category":"model","type":"select","currentValue":"a"}]),
             json!([{"id":"m","category":"model","type":"select","currentValue":1}]),
         ] {
-            let error = find_select_option(Some(&malformed), "model").unwrap_err();
+            let error = find_select_option(&malformed, "model").unwrap_err();
             assert_eq!(
                 error.kind(),
                 io::ErrorKind::InvalidData,
@@ -639,17 +593,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_config_options_sets_model_then_refreshed_effort_and_skips_matching() {
+    async fn apply_config_options_always_sets_model_then_refreshed_effort() {
         use crate::agent::ReasoningEffort;
 
         let initial = json!([
-            {"id":"selected_model","category":"model","type":"select","currentValue":"basic"}
+            {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-neon"}
         ]);
         let after_model = json!([
-            {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-neon"},
-            {"id":"neon_thought","category":"thought_level","type":"select","currentValue":"medium"}
-        ]);
-        let after_effort = json!([
             {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-neon"},
             {"id":"neon_thought","category":"thought_level","type":"select","currentValue":"high"}
         ]);
@@ -664,7 +614,7 @@ mod tests {
                 }
             }),
             json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":after_model}}),
-            json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":after_effort}}),
+            json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":after_model}}),
         ]
         .map(|frame| format!("{frame}\n"))
         .concat();
@@ -695,21 +645,6 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"ses-1","configId":"neon_thought","value":"high"}}),
             ]
         );
-
-        // Model update already satisfies requested thought_level -> only one set_config_option call.
-        let input = [
-            json!({"jsonrpc":"2.0","id":1,"result":{"configOptions":initial}}),
-            json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":after_effort}}),
-        ]
-        .map(|frame| format!("{frame}\n"))
-        .concat();
-        let mut sent = Vec::new();
-        let mut client = Client::new(input.as_bytes(), &mut sent, Vec::new());
-        client
-            .resume_session("ses-1", Path::new("/repo"), &options)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(sent).unwrap().lines().count(), 2);
     }
 
     #[tokio::test]
@@ -738,15 +673,6 @@ mod tests {
                     json!({"jsonrpc":"2.0","id":2,"result":{}}),
                 ],
                 "expected configOptions array",
-            ),
-            (
-                vec![
-                    json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-1","configOptions":initial}}),
-                    json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":[
-                        {"id":"selected_model","category":"model","type":"select","currentValue":"private-stuck"}
-                    ]}}),
-                ],
-                "did not apply model",
             ),
             (
                 vec![

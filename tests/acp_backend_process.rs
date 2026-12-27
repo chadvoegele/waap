@@ -971,15 +971,31 @@ fn applies_model_and_effort_on_fresh_and_reapplies_after_resume_reset() {
 }
 
 #[test]
-fn skips_set_config_option_when_current_value_already_matches() {
+fn applies_explicit_overrides_even_when_current_value_already_matches() {
     for (turn, model, effort, expected_calls) in [
-        ("new", Some("gemini-4-flash"), Some("medium"), vec![]),
-        ("resume", Some("gemini-4-flash"), Some("medium"), vec![]),
         (
             "new",
             Some("gemini-4-flash"),
-            Some("high"),
-            vec![("thinking_level".to_owned(), "high".to_owned())],
+            Some("medium"),
+            vec![
+                ("selected_model".to_owned(), "gemini-4-flash".to_owned()),
+                ("thinking_level".to_owned(), "medium".to_owned()),
+            ],
+        ),
+        (
+            "resume",
+            Some("gemini-4-flash"),
+            Some("medium"),
+            vec![
+                ("selected_model".to_owned(), "gemini-4-flash".to_owned()),
+                ("thinking_level".to_owned(), "medium".to_owned()),
+            ],
+        ),
+        (
+            "new",
+            None,
+            Some("medium"),
+            vec![("thinking_level".to_owned(), "medium".to_owned())],
         ),
     ] {
         let project = if turn == "resume" {
@@ -1093,7 +1109,7 @@ fn config_option_failures_abort_before_prompt_sanitize_errors_and_reap() {
             Some("high"),
             Some("mismatch-model"),
             "server did not apply model value \"gemini-4-neon\"",
-            1,
+            2,
         ),
     ] {
         let project = if turn == "resume" {
