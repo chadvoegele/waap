@@ -165,9 +165,13 @@ run. Uncorrelated responses cannot satisfy a request.
 
 `PiBackend::abort` must call the shared `ControlClient::stop` and return
 `StopAccepted` only after driver acknowledgement. Do not match argv, signal an
-unidentified process, retry automatically, or independently mark the record
-aborted. Missing/stale sockets and unpublished startup endpoints return errors.
-The state lock must be released before waiting on the live owner.
+unidentified process, or retry automatically. When the expected control socket
+is absent (`ENOENT`), `agent stop` marks the record `aborted` via the existing
+metadata check (`Stopped agent`); an absent socket can occur during startup
+before socket publication, and updating metadata does not terminate any process.
+Stale existing sockets and invalid runtime configuration still return errors
+without changing state. The state lock must be released before waiting on the
+live owner.
 
 The driver retains one stop intent, rejects subsequent control commands while
 stopping, and completes this bounded sequence:

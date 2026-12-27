@@ -796,11 +796,228 @@ mod tests {
         );
     }
 
+    #[test]
+    fn missing_control_socket_aborts_running_agents_across_socket_backends() {
+        use crate::agent::backend::AbortOutcome;
+        use crate::root::find_control_root_in;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_git::init_repo_with_commit(dir.path());
+        for (id, system) in [
+            ("aa-acp", "acp"),
+            ("aa-claude", "claude"),
+            ("aa-codex", "codex"),
+            ("aa-pi", "pi"),
+        ] {
+            write_system_agent(dir.path(), id, "running", system, Some("ses_saved"));
+            let root =
+                Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap());
+            let result = super::stop_agents_with_systems(dir.path(), root, Some(id)).unwrap();
+            assert_eq!(result.agent_stops.len(), 1);
+            assert_eq!(result.agent_stops[0].outcome, AbortOutcome::Stopped);
+            assert_eq!(result.agent_stops[0].report.metadata.status, "aborted");
+            assert_eq!(
+                result.agent_stops[0].report.metadata.session_id.as_deref(),
+                Some("ses_saved")
+            );
+            assert_eq!(
+                load_agent_report(dir.path(), id).unwrap().metadata.status,
+                "aborted"
+            );
+        }
+
+        // Stop-all aborts every running socket-backed agent with a missing socket.
+        for (id, system) in [
+            ("aa-all-acp", "acp"),
+            ("aa-all-codex", "codex"),
+            ("aa-all-pi", "pi"),
+        ] {
+            write_system_agent(dir.path(), id, "running", system, None);
+        }
+        let root = Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap());
+        let result = super::stop_agents_with_systems(dir.path(), root, None).unwrap();
+        let ids: Vec<&str> = result
+            .agent_stops
+            .iter()
+            .map(|stop| stop.report.agent_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["aa-all-acp", "aa-all-codex", "aa-all-pi"]);
+        for stop in &result.agent_stops {
+            assert_eq!(stop.outcome, AbortOutcome::Stopped);
+            assert_eq!(stop.report.metadata.status, "aborted");
+        }
+    }
+
+    #[test]
+    fn missing_control_socket_preserves_concurrent_metadata_update() {
+        let dir = tempdir().unwrap();
+        crate::test_git::init_repo_with_commit(dir.path());
+        write_system_agent(dir.path(), "aa-raced", "running", "pi", None);
+        let expected = load_agent_report(dir.path(), "aa-raced").unwrap();
+
+        // Simulate the owner settling concurrently before stop acquires the persistence lock.
+        write_system_agent(
+            dir.path(),
+            "aa-raced",
+            "completed",
+            "pi",
+            Some("ses_completed"),
+        );
+        let report = super::persist_stopped_agent(dir.path(), &expected).unwrap();
+        assert_eq!(report.metadata.status, "completed");
+        assert_eq!(report.metadata.session_id.as_deref(), Some("ses_completed"));
+        assert_eq!(
+            load_agent_report(dir.path(), "aa-raced")
+                .unwrap()
+                .metadata
+                .status,
+            "completed"
+        );
+    }
+
+    #[test]
+    fn stale_socket_live_acp_and_runtime_errors_preserve_running_state() {
+        use crate::agent::control::SocketPath;
+        use crate::root::find_control_root_in;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+
+        let dir = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_git::init_repo_with_commit(dir.path());
+
+        for system in ["acp", "claude", "codex", "pi"] {
+            let id = format!("aa-{system}");
+            write_system_agent(dir.path(), &id, "running", system, Some("ses_1"));
+            let before = fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap();
+
+            // Invalid control root must fail without mutating state.
+            let error = super::stop_agents_with_systems(
+                dir.path(),
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "XDG_RUNTIME_DIR must be set",
+                )),
+                Some(&id),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
+                before
+            );
+
+            // Missing runtime directory itself must fail without treating the socket as missing.
+            let missing_runtime = runtime.path().join("does-not-exist");
+            let missing_root =
+                Ok(find_control_root_in(dir.path(), Some(missing_runtime.as_os_str())).unwrap());
+            let error =
+                super::stop_agents_with_systems(dir.path(), missing_root, Some(&id)).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid runtime directory"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
+                before
+            );
+
+            // Insecure runtime directory permissions must fail without mutating state.
+            fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let insecure_root =
+                Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap());
+            let error =
+                super::stop_agents_with_systems(dir.path(), insecure_root, Some(&id)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+            let root = find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap();
+            let socket_path = SocketPath::for_agent(&root, &id).unwrap();
+            fs::create_dir_all(socket_path.as_path().parent().unwrap()).unwrap();
+
+            // Stale existing socket must fail without mutating state.
+            drop(UnixDatagram::bind(socket_path.as_path()).unwrap());
+            let error = super::stop_agents_with_systems(
+                dir.path(),
+                Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap()),
+                Some(&id),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("stale endpoint"), "{error}");
+            assert_eq!(
+                fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
+                before
+            );
+            fs::remove_file(socket_path.as_path()).unwrap();
+
+            // Dangling symlink at socket path must fail without mutating state.
+            std::os::unix::fs::symlink(runtime.path().join("nowhere"), socket_path.as_path())
+                .unwrap();
+            let error = super::stop_agents_with_systems(
+                dir.path(),
+                Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap()),
+                Some(&id),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("cannot connect"), "{error}");
+            assert_eq!(
+                fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
+                before
+            );
+            fs::remove_file(socket_path.as_path()).unwrap();
+
+            // Live ACP socket retains unsupported active-stop error.
+            if system == "acp" {
+                let _listener = UnixListener::bind(socket_path.as_path()).unwrap();
+                let error = super::stop_agents_with_systems(
+                    dir.path(),
+                    Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap()),
+                    Some(&id),
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("interrupt the owning invocation"),
+                    "{error}"
+                );
+                assert_eq!(
+                    fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
+                    before
+                );
+                fs::remove_file(socket_path.as_path()).unwrap();
+            }
+        }
+    }
+
     fn agent_ids(reports: &[AgentReport]) -> Vec<&str> {
         reports
             .iter()
             .map(|report| report.agent_id.as_str())
             .collect()
+    }
+
+    fn write_system_agent(
+        waap_root: &Path,
+        agent_id: &str,
+        status: &str,
+        system: &str,
+        session_id: Option<&str>,
+    ) {
+        let session_id = session_id
+            .map(|session_id| format!("session_id = \"{session_id}\"\n"))
+            .unwrap_or_default();
+        write_file(
+            &waap_root.join(format!("agents/{agent_id}/agent.md")),
+            &format!(
+                "+++\ncreation_date = 2026-06-18T15:00:34Z\nrole = \"developer\"\nstatus = \"{status}\"\nsystem = \"{system}\"\n{session_id}+++\n\n# Purpose\n"
+            ),
+        );
     }
 
     fn write_agent(waap_root: &Path, agent_id: &str, status: &str) {

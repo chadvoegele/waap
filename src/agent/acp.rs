@@ -86,15 +86,16 @@ fn stage(stage: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("acp {stage}: {error}"))
 }
 
+#[derive(Default)]
 pub(super) struct AcpBackend {
-    launch: Launch,
+    launch: Option<Launch>,
 }
 
 impl AcpBackend {
     pub(super) fn from_env() -> io::Result<Self> {
         let command = std::env::var("WAAP_ACP_COMMAND").map_err(|_| command_error())?;
         Ok(Self {
-            launch: Launch::parse(&command)?,
+            launch: Some(Launch::parse(&command)?),
         })
     }
 
@@ -104,11 +105,12 @@ impl AcpBackend {
         saved_session: Option<&str>,
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
+        let launch = self.launch.as_ref().ok_or_else(command_error)?;
         let mut signals =
             OwnerSignals::register().map_err(|error| stage("register signals", error))?;
-        let mut command = tokio::process::Command::new(&self.launch.program);
+        let mut command = tokio::process::Command::new(&launch.program);
         command
-            .args(&self.launch.args)
+            .args(&launch.args)
             .current_dir(context.repository_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

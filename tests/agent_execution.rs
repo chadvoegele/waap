@@ -784,7 +784,7 @@ fn completion_during_native_submission_reports_uncertainty_without_retry() {
 }
 
 #[test]
-fn stop_all_reports_stale_claude_without_repairing_state() {
+fn stop_all_preserves_stale_socket_and_aborts_missing_socket_alongside_live_codex() {
     let mut run = SteeringRun::start("steering-lifecycle");
     let root = run.repo.path();
     let state = root.join(".state");
@@ -802,12 +802,20 @@ fn stop_all_reports_stale_claude_without_repairing_state() {
         "status = \"running\"\nsession_id = \"ses_claude\"",
     );
     fs::write(&legacy, contents).unwrap();
+
+    // A stale existing socket still blocks stop-all without mutating state.
+    let stale_socket = run.socket.parent().unwrap().join("aa-000legacy.sock");
+    drop(std::os::unix::net::UnixDatagram::bind(&stale_socket).unwrap());
     let output = waap_command(root, run.mode, run.runtime.path())
         .args(["--output-format", "json", "agent", "stop"])
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("aa-000legacy"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("aa-000legacy") && stderr.contains("stale endpoint"),
+        "{stderr}"
+    );
     assert!(
         fs::read_to_string(state.join("agents/aa-000legacy/agent.md"))
             .unwrap()
@@ -816,14 +824,27 @@ fn stop_all_reports_stale_claude_without_repairing_state() {
     assert!(fs::read_to_string(state.join("agents/aa-ready/agent.md"))
         .unwrap()
         .contains("status = \"ready\""));
-    fs::remove_dir_all(legacy.parent().unwrap()).unwrap();
+
+    // Once the socket is absent (ENOENT), stop-all aborts the missing-socket record
+    // and still dispatches native stop to the live Codex run.
+    fs::remove_file(&stale_socket).unwrap();
     let output = waap_command(root, run.mode, run.runtime.path())
         .args(["--output-format", "json", "agent", "stop"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["stopped_agents"].as_array().unwrap().len(), 1);
+    let stopped = report["stopped_agents"].as_array().unwrap();
+    assert_eq!(stopped.len(), 2);
+    assert_eq!(stopped[0]["agent_id"], "aa-000legacy");
+    assert_eq!(stopped[0]["metadata"]["status"], "aborted");
+    assert_eq!(stopped[1]["agent_id"], run.agent_id);
+    assert!(fs::read_to_string(&legacy)
+        .unwrap()
+        .contains("status = \"aborted\""));
+    assert!(fs::read_to_string(state.join("agents/aa-ready/agent.md"))
+        .unwrap()
+        .contains("status = \"ready\""));
     run.finish("aborted", true);
     let interrupts: Vec<_> = run
         .requests()
