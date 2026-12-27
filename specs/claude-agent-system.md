@@ -19,7 +19,7 @@ Run, resume, steer, and stop Claude Code agents through WAAP.
 ## Non-goals
 
 - Durable follow-up queues or hot-reloading plugins or settings.
-- Repairing stale `running` records or stopping a legacy owner without a working control socket.
+- Stopping a legacy owner without a working control socket, or repairing records whose control socket still exists as a stale endpoint.
 
 ## Specification
 
@@ -27,7 +27,7 @@ Run, resume, steer, and stop Claude Code agents through WAAP.
 - Prefer the stored `--model` over `CLAUDE_MODEL`. Pass stored `--reasoning-effort` as `--effort` unchanged; accept `low`, `medium`, `high`, `xhigh`, and `max`. Otherwise use Claude's configured defaults.
 - Send prompt text on stdin after the owner binds its control socket. Preserve a single native result JSON object on stdout, not the protocol trace. A successful process exit without a successful result must not mark the turn completed. Once Claude reports a lifecycle event for the prompt, only a successful result naming the prompt's UUID in `user_message_uuid` or `user_message_uuids` settles it; ignore other successful results, such as a stale one for a background task notification while a resumed prompt is queued. Error results still settle. Without lifecycle events for the prompt, the first result settles it.
 - After a successful result, send a `control_request` with a unique `request_id` and `request.subtype` `end_session`, then close stdin. Do not await an acknowledgement; if Claude already closed its input, proceed. Writing the request, draining stdout, and waiting for exit share one 30-second deadline. If Claude has not exited by then, warn, then terminate and reap it; mark the turn completed only if that cleanup succeeds. Once Claude exits, keep the turn completed even if it exits nonzero. After an unsuccessful result, only close stdin; a timeout still fails the turn.
-- Send stop to the live owner through the shared control socket. After submitting the prompt, confirm stop only on the matching native `interrupt` acknowledgement; send `cancel_queued: true`. A SIGINT or SIGTERM to the owner uses the same interrupt path. The owner cleans up the child and persists the final status; the stop CLI does not set `aborted`.
+- Send stop to the live owner through the shared control socket. After submitting the prompt, confirm stop only on the matching native `interrupt` acknowledgement; send `cancel_queued: true`. A SIGINT or SIGTERM to the owner uses the same interrupt path. Live owners clean up the child and persist the final status. When the expected control socket is absent (`ENOENT`), `agent stop` marks the running record `aborted` via the existing metadata check (`Stopped agent`); an absent socket can occur during startup, and updating metadata does not terminate any process. Stale existing sockets and invalid runtime configuration still fail without changing state.
 
 ### Steering
 
