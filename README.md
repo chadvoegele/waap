@@ -85,8 +85,6 @@ waap agent prompt --agent-id aa-file-picker-implementer --delivery=steer \
 waap agent stop --agent-id aa-file-picker-implementer
 ```
 
-If a `running` `acp`, `claude`, `codex`, or `pi` agent has no control socket (`ENOENT`), `waap agent stop` marks the record `aborted`. An absent socket can occur during startup, and updating metadata does not terminate any process; stale existing sockets and invalid runtime configuration still fail without changing state.
-
 Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended.
 
 After the turn ends, resume a session by sending another `waap agent prompt` with the same agent ID.
