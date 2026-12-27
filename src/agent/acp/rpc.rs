@@ -6,6 +6,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::RunOutcome;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ServerCapabilities {
+    pub(super) session_resume: bool,
+}
+
 pub(super) struct Client<R, W, O> {
     reader: R,
     writer: W,
@@ -23,7 +28,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         }
     }
 
-    pub(super) async fn initialize(&mut self) -> io::Result<()> {
+    pub(super) async fn initialize(&mut self) -> io::Result<ServerCapabilities> {
         const PROTOCOL_VERSION: u64 = 1;
         let result = self
             .request(
@@ -37,13 +42,13 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
                 "expected protocolVersion {PROTOCOL_VERSION} from server"
             )));
         }
-        Ok(())
+        Ok(ServerCapabilities {
+            session_resume: advertises_session_resume(&result)?,
+        })
     }
 
     pub(super) async fn new_session(&mut self, cwd: &Path) -> io::Result<String> {
-        let cwd = cwd
-            .to_str()
-            .ok_or_else(|| invalid("checkout path is not UTF-8"))?;
+        let cwd = utf8_cwd(cwd)?;
         let result = self
             .request("session/new", json!({"cwd":cwd, "mcpServers":[]}), None)
             .await?;
@@ -52,6 +57,29 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| invalid("expected a nonempty sessionId"))?
             .to_owned())
+    }
+
+    pub(super) async fn resume_session(&mut self, session: &str, cwd: &Path) -> io::Result<()> {
+        let cwd = utf8_cwd(cwd)?;
+        let result = self
+            .request(
+                "session/resume",
+                json!({"sessionId":session, "cwd":cwd, "mcpServers":[]}),
+                None,
+            )
+            .await?;
+        let result = result
+            .as_object()
+            .ok_or_else(|| invalid("expected a JSON object from session/resume"))?;
+        if result
+            .get("sessionId")
+            .is_some_and(|returned| returned.as_str() != Some(session))
+        {
+            return Err(invalid(
+                "server returned a different sessionId from session/resume",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn prompt(&mut self, session: &str, text: &str) -> io::Result<RunOutcome> {
@@ -150,6 +178,37 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         self.writer.write_all(&bytes).await?;
         self.writer.flush().await
     }
+}
+
+fn utf8_cwd(cwd: &Path) -> io::Result<&str> {
+    cwd.to_str()
+        .ok_or_else(|| invalid("checkout path is not UTF-8"))
+}
+
+fn advertises_session_resume(result: &Value) -> io::Result<bool> {
+    let Some(agent_capabilities) = non_null(result.get("agentCapabilities")) else {
+        return Ok(false);
+    };
+    let agent_capabilities = agent_capabilities
+        .as_object()
+        .ok_or_else(|| invalid("expected agentCapabilities to be an object"))?;
+    let Some(session_capabilities) = non_null(agent_capabilities.get("sessionCapabilities")) else {
+        return Ok(false);
+    };
+    let session_capabilities = session_capabilities
+        .as_object()
+        .ok_or_else(|| invalid("expected sessionCapabilities to be an object"))?;
+    match session_capabilities.get("resume") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Object(_)) | Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(invalid(
+            "expected sessionCapabilities.resume to be an object",
+        )),
+    }
+}
+
+fn non_null(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| !value.is_null())
 }
 
 fn reply_to_server_request(method: &str, id: &Value) -> io::Result<Value> {
@@ -267,5 +326,138 @@ mod tests {
         let mut client = Client::new(input.as_slice(), Vec::new(), Vec::new());
         let error = client.prompt("s", "text").await.unwrap_err();
         assert!(error.to_string().contains("unterminated"));
+    }
+
+    #[tokio::test]
+    async fn initialize_checks_advertised_session_resume_capability() {
+        for (result, expected) in [
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}),
+                true,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{"_meta":{"x":1}}}}}),
+                true,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":true}}}),
+                true,
+            ),
+            (json!({"protocolVersion":1}), false),
+            (json!({"protocolVersion":1,"agentCapabilities":null}), false),
+            (json!({"protocolVersion":1,"agentCapabilities":{}}), false),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                false,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":null}}),
+                false,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{}}}),
+                false,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"load":{},"fork":{}}}}),
+                false,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":null}}}),
+                false,
+            ),
+            (
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":false}}}),
+                false,
+            ),
+        ] {
+            let input = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"result":result}));
+            let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
+            assert_eq!(
+                client.initialize().await.unwrap(),
+                ServerCapabilities {
+                    session_resume: expected,
+                },
+                "{result}"
+            );
+        }
+
+        for invalid_result in [
+            json!({"protocolVersion":1,"agentCapabilities":[]}),
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":"bad"}}),
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":"yes"}}}),
+            json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":[]}}}),
+        ] {
+            let input = format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"result":invalid_result})
+            );
+            let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
+            let error = client.initialize().await.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{invalid_result}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_session_sends_saved_id_cwd_and_mcp_servers_and_validates_response() {
+        for result in [
+            json!({}),
+            json!({"configOptions":[],"_meta":{"ok":true}}),
+            json!({"sessionId":"ses-雪"}),
+        ] {
+            let input = format!(
+                "{}\n{}\n",
+                json!({
+                    "jsonrpc":"2.0",
+                    "method":"session/update",
+                    "params":{
+                        "sessionId":"ses-雪",
+                        "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"history"}}
+                    }
+                }),
+                json!({"jsonrpc":"2.0","id":1,"result":result}),
+            );
+            let mut sent = Vec::new();
+            let mut client = Client::new(input.as_bytes(), &mut sent, Vec::new());
+            client
+                .resume_session("ses-雪", Path::new("/repo/worktree"))
+                .await
+                .unwrap();
+            assert!(client.output.is_empty());
+            let request: Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(
+                request,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":1,
+                    "method":"session/resume",
+                    "params":{"sessionId":"ses-雪","cwd":"/repo/worktree","mcpServers":[]}
+                })
+            );
+        }
+
+        for bad_result in [
+            json!(null),
+            json!([]),
+            json!("ok"),
+            json!({"sessionId":"other"}),
+            json!({"sessionId":null}),
+        ] {
+            let input = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"result":bad_result}));
+            let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
+            let error = client
+                .resume_session("ses-雪", Path::new("/repo"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{bad_result}: {error}"
+            );
+        }
     }
 }

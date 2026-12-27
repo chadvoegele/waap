@@ -1,7 +1,7 @@
 +++
 status = "final"
 created = 2026-11-26
-last_update = 2026-12-03
+last_update = 2026-12-27
 +++
 
 # Agent prompt delivery
@@ -72,7 +72,7 @@ Starting a turn preserves backend output streaming. Do not add an output field o
 
 ### Starting and resuming turns
 
-Start on the agent’s backend and send the prompt. When the record has no session ID, persist the first ID from the backend. A `completed` or `aborted` agent must have a saved ID and a backend that supports follow-up turns. Claude and Pi support follow-up turns. Pass the saved ID to Claude as `--resume <id>` and to Pi as `--session-id <id>`. Leave it unchanged in WAAP state. WAAP does not inspect backend session stores.
+Start on the agent’s backend and send the prompt. When the record has no session ID, persist the first ID from the backend. A `completed` or `aborted` agent must have a saved ID and a backend that supports follow-up turns. ACP, Claude, and Pi support follow-up turns. Pass the saved ID to [ACP](acp-backend.md) via `session/resume` when the server advertises `sessionCapabilities.resume`, to Claude as `--resume <id>`, and to Pi as `--session-id <id>`. Leave it unchanged in WAAP state. WAAP does not inspect backend session stores.
 
 Each WAAP process that starts a run owns it until settlement. An explicit follow-up after settlement uses a new WAAP process to resume the saved backend session. Backend turn IDs, when available, remain in memory and must not be written to WAAP state.
 

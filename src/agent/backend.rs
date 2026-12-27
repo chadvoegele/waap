@@ -135,17 +135,17 @@ impl AgentSystem {
     pub(super) fn validate_delivery(
         &self,
         status: AgentStatus,
-        has_session: bool,
+        session_id: Option<&str>,
         delivery: Delivery,
     ) -> io::Result<()> {
         match self {
-            Self::Acp => acp::validate_delivery(status, has_session, delivery),
+            Self::Acp => acp::validate_delivery(status, session_id, delivery),
             _ => Ok(()),
         }
     }
 
     pub(super) fn supports_resume(&self) -> bool {
-        matches!(self, Self::Pi | Self::Claude)
+        matches!(self, Self::Acp | Self::Pi | Self::Claude)
     }
 }
 
@@ -166,7 +166,7 @@ impl Backend {
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
         match self {
-            Self::Acp(b) => b.start(context, receiver).await,
+            Self::Acp(b) => b.start(context, session_id, receiver).await,
             Self::Claude(b) => b.start(context, session_id, receiver).await,
             Self::Codex(b) => b.start(context, receiver).await,
             Self::Opencode(b) => b.start(context, receiver).await,
