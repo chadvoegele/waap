@@ -77,14 +77,14 @@ pub(crate) enum AgentCommand {
             long,
             value_parser = parse_non_empty_model,
             help = "Model override for ACP, Claude, Codex, or Pi",
-            long_help = "Model override for ACP, Claude, Codex, or Pi.\n\nACP applies it through the server's model config option on each start or resume.\nTakes precedence over CLAUDE_MODEL, CODEX_MODEL, or WAAP_PI_MODEL for Claude, Codex, or Pi."
+            long_help = "Model override for ACP, Claude, Codex, or Pi. Takes precedence over CLAUDE_MODEL, CODEX_MODEL, or WAAP_PI_MODEL for Claude, Codex, or Pi."
         )]
         model: Option<String>,
         #[arg(
             long,
             value_enum,
             help = "Reasoning effort for ACP, Claude, Codex, or Pi",
-            long_help = "Reasoning effort for ACP, Claude, Codex, or Pi.\n\nACP: validated against the server's thought_level config option on each start or resume.\nClaude: low, medium, high, xhigh, max.\nCodex: all listed values except off.\nPi: all listed values except none and ultra."
+            long_help = "Reasoning effort for ACP, Claude, Codex, or Pi.\n\nACP: supported levels depend on the server and model.\nClaude: low, medium, high, xhigh, max.\nCodex: all listed values except off.\nPi: all listed values except none and ultra."
         )]
         reasoning_effort: Option<ReasoningEffort>,
     },
@@ -186,8 +186,8 @@ mod tests {
             "[default: pi]",
             "[possible values: acp, opencode, claude, codex, pi]",
             "Model override for ACP, Claude, Codex, or Pi",
-            "ACP applies it through the server's model config option",
-            "ACP: validated against the server's thought_level config option",
+            "Takes precedence over CLAUDE_MODEL, CODEX_MODEL, or WAAP_PI_MODEL for Claude, Codex, or Pi.",
+            "ACP: supported levels depend on the server and model.",
             "Claude: low, medium, high, xhigh, max.",
             "Codex: all listed values except off.",
             "Pi: all listed values except none and ultra.",
