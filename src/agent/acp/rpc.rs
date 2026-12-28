@@ -4,7 +4,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::RunOutcome;
+use super::{AgentRunOptions, RunOutcome};
 
 pub(super) struct ServerCapabilities {
     session_resume: bool,
@@ -56,19 +56,31 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         })
     }
 
-    pub(super) async fn new_session(&mut self, cwd: &Path) -> io::Result<String> {
+    pub(super) async fn new_session(
+        &mut self,
+        cwd: &Path,
+        options: &AgentRunOptions,
+    ) -> io::Result<String> {
         let cwd = encode_cwd_as_utf8(cwd)?;
         let result = self
             .request("session/new", json!({"cwd":cwd, "mcpServers":[]}), None)
             .await?;
-        Ok(result["sessionId"]
+        let session_id = result["sessionId"]
             .as_str()
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| invalid("expected a nonempty sessionId"))?
-            .to_owned())
+            .to_owned();
+        self.apply_config_options(&session_id, result, options)
+            .await?;
+        Ok(session_id)
     }
 
-    pub(super) async fn resume_session(&mut self, session: &str, cwd: &Path) -> io::Result<()> {
+    pub(super) async fn resume_session(
+        &mut self,
+        session: &str,
+        cwd: &Path,
+        options: &AgentRunOptions,
+    ) -> io::Result<()> {
         let cwd = encode_cwd_as_utf8(cwd)?;
         let result = self
             .request(
@@ -77,16 +89,72 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
                 None,
             )
             .await?;
-        let result = result
+        let object = result
             .as_object()
             .ok_or_else(|| invalid("expected a JSON object from session/resume"))?;
-        if result
+        if object
             .get("sessionId")
             .is_some_and(|returned| returned.as_str() != Some(session))
         {
             return Err(invalid(
                 "server returned a different sessionId from session/resume",
             ));
+        }
+        self.apply_config_options(session, result, options).await
+    }
+
+    async fn apply_config_options(
+        &mut self,
+        session: &str,
+        response: Value,
+        options: &AgentRunOptions,
+    ) -> io::Result<()> {
+        let requested = [
+            options.model.as_deref().map(|value| ("model", value)),
+            options
+                .reasoning_effort
+                .map(|effort| ("thought_level", effort.as_str())),
+        ];
+        if requested.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        self.set_and_verify_config_options(session, response, requested)
+            .await
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("session/set_config_option: {error}"))
+            })
+    }
+
+    async fn set_and_verify_config_options(
+        &mut self,
+        session: &str,
+        mut response: Value,
+        requested: [Option<(&str, &str)>; 2],
+    ) -> io::Result<()> {
+        for (category, value) in requested.into_iter().flatten() {
+            let id = find_select_option(&response["configOptions"], category)?
+                .0
+                .to_owned();
+            response = self
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId":session, "configId":id, "value":value}),
+                    None,
+                )
+                .await?;
+            if !response.is_object() || !response["configOptions"].is_array() {
+                return Err(invalid(
+                    "expected configOptions array from session/set_config_option",
+                ));
+            }
+        }
+        for (category, value) in requested.into_iter().flatten() {
+            let (_, current) = find_select_option(&response["configOptions"], category)?;
+            if current != value {
+                return Err(invalid(format!(
+                    "server did not apply {category} value {value:?}"
+                )));
+            }
         }
         Ok(())
     }
@@ -266,6 +334,46 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+fn find_select_option<'a>(
+    config_options: &'a Value,
+    category: &str,
+) -> io::Result<(&'a str, &'a str)> {
+    if config_options.is_null() {
+        return Err(unsupported_config_category(category));
+    }
+    let entries = config_options
+        .as_array()
+        .ok_or_else(|| invalid("expected configOptions to be an array"))?;
+    let mut found = None;
+    for entry in entries {
+        if entry["category"].as_str() != Some(category) || entry["type"].as_str() != Some("select")
+        {
+            continue;
+        }
+        if found.is_some() {
+            return Err(invalid(format!(
+                "server advertised multiple {category} configOptions"
+            )));
+        }
+        let id = entry["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| invalid("expected a nonempty configOptions id"))?;
+        let current = entry["currentValue"]
+            .as_str()
+            .ok_or_else(|| invalid("expected configOptions currentValue to be a string"))?;
+        found = Some((id, current));
+    }
+    found.ok_or_else(|| unsupported_config_category(category))
+}
+
+fn unsupported_config_category(category: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("server does not advertise a selectable {category} config option"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +497,11 @@ mod tests {
             let mut sent = Vec::new();
             let mut client = Client::new(input.as_bytes(), &mut sent, Vec::new());
             client
-                .resume_session("ses-雪", Path::new("/repo/worktree"))
+                .resume_session(
+                    "ses-雪",
+                    Path::new("/repo/worktree"),
+                    &AgentRunOptions::default(),
+                )
                 .await
                 .unwrap();
             assert!(client.output.is_empty());
@@ -418,7 +530,7 @@ mod tests {
             let input = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"result":bad_result}));
             let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
             let error = client
-                .resume_session("ses-雪", Path::new("/repo"))
+                .resume_session("ses-雪", Path::new("/repo"), &AgentRunOptions::default())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -426,6 +538,170 @@ mod tests {
                 io::ErrorKind::InvalidData,
                 "{bad_result}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn find_select_option_maps_category_and_validates_structure() {
+        let options = json!([
+            {"id":"mode","category":"mode","type":"select","currentValue":"code"},
+            {"id":"auto","category":null,"type":"boolean","currentValue":true},
+            {"id":"model_toggle","category":"model","type":"boolean","currentValue":false},
+            {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-flash"},
+            {"id":"thinking","category":"thought_level","type":"select","currentValue":"medium"}
+        ]);
+
+        assert_eq!(
+            find_select_option(&options, "model").unwrap(),
+            ("selected_model", "gemini-4-flash")
+        );
+        assert_eq!(
+            find_select_option(&options, "thought_level").unwrap(),
+            ("thinking", "medium")
+        );
+
+        for missing in [
+            Value::Null,
+            json!([]),
+            json!([{"id":"mode","category":"mode","type":"select","currentValue":"a"}]),
+            json!([{"id":"m","category":"model","type":"boolean","currentValue":true}]),
+        ] {
+            let error = find_select_option(&missing, "model").unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::Unsupported,
+                "{missing}: {error}"
+            );
+        }
+
+        for malformed in [
+            json!("bad"),
+            json!([
+                {"id":"m1","category":"model","type":"select","currentValue":"a"},
+                {"id":"m2","category":"model","type":"select","currentValue":"a"}
+            ]),
+            json!([{"id":" ","category":"model","type":"select","currentValue":"a"}]),
+            json!([{"id":"m","category":"model","type":"select","currentValue":1}]),
+        ] {
+            let error = find_select_option(&malformed, "model").unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{malformed}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_config_options_always_sets_model_then_refreshed_effort() {
+        use crate::agent::ReasoningEffort;
+
+        let initial = json!([
+            {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-neon"}
+        ]);
+        let after_model = json!([
+            {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-neon"},
+            {"id":"neon_thought","category":"thought_level","type":"select","currentValue":"high"}
+        ]);
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-1","configOptions":initial}}),
+            json!({
+                "jsonrpc":"2.0",
+                "method":"session/update",
+                "params":{
+                    "sessionId":"ses-1",
+                    "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"noise"}}
+                }
+            }),
+            json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":after_model}}),
+            json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":after_model}}),
+        ]
+        .map(|frame| format!("{frame}\n"))
+        .concat();
+        let options = AgentRunOptions {
+            model: Some("gemini-4-neon".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+        let mut sent = Vec::new();
+        let mut client = Client::new(input.as_bytes(), &mut sent, Vec::new());
+        assert_eq!(
+            client
+                .new_session(Path::new("/repo"), &options)
+                .await
+                .unwrap(),
+            "ses-1"
+        );
+        assert!(client.output.is_empty());
+        let requests: Vec<Value> = String::from_utf8(sent)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"session/set_config_option","params":{"sessionId":"ses-1","configId":"selected_model","value":"gemini-4-neon"}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"ses-1","configId":"neon_thought","value":"high"}}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_config_options_rejects_rpc_errors_malformed_responses_and_mismatches() {
+        use crate::agent::ReasoningEffort;
+
+        let initial = json!([
+            {"id":"selected_model","category":"model","type":"select","currentValue":"basic"},
+            {"id":"thinking","category":"thought_level","type":"select","currentValue":"low"}
+        ]);
+        let options = AgentRunOptions {
+            model: Some("gemini-4-neon".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+        let cases = [
+            (
+                vec![
+                    json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-1","configOptions":initial}}),
+                    json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"private server message"}}),
+                ],
+                "-32602",
+            ),
+            (
+                vec![
+                    json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-1","configOptions":initial}}),
+                    json!({"jsonrpc":"2.0","id":2,"result":{}}),
+                ],
+                "expected configOptions array",
+            ),
+            (
+                vec![
+                    json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-1","configOptions":initial}}),
+                    json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":[
+                        {"id":"selected_model","category":"model","type":"select","currentValue":"gemini-4-neon"},
+                        {"id":"thinking","category":"thought_level","type":"select","currentValue":"low"}
+                    ]}}),
+                    json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":[
+                        {"id":"selected_model","category":"model","type":"select","currentValue":"private-reverted"},
+                        {"id":"thinking","category":"thought_level","type":"select","currentValue":"high"}
+                    ]}}),
+                ],
+                "did not apply model",
+            ),
+        ];
+        for (frames, detail) in cases {
+            let input: String = frames.into_iter().map(|f| format!("{f}\n")).collect();
+            let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
+            let error = client
+                .new_session(Path::new("/repo"), &options)
+                .await
+                .unwrap_err();
+            let text = error.to_string();
+            assert!(
+                text.contains("session/set_config_option:") && text.contains(detail),
+                "{text}"
+            );
+            assert!(!text.contains("private"), "{text}");
         }
     }
 }

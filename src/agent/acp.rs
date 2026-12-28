@@ -13,7 +13,7 @@ use super::backend::{AgentSessionRun, RunOutcome, Runner, StartContext};
 use super::commands::Command;
 use super::process::{collapse_errors, AgentProcess};
 use super::unsupported_commands::await_with_unsupported_commands;
-use super::AgentStatus;
+use super::{AgentRunOptions, AgentStatus};
 use crate::cli::Delivery;
 use rpc::Client;
 
@@ -88,13 +88,15 @@ fn stage(stage: &str, error: io::Error) -> io::Error {
 
 pub(super) struct AcpBackend {
     launch: Launch,
+    options: AgentRunOptions,
 }
 
 impl AcpBackend {
-    pub(super) fn from_env() -> io::Result<Self> {
+    pub(super) fn from_env(options: &AgentRunOptions) -> io::Result<Self> {
         let command = std::env::var("WAAP_ACP_COMMAND").map_err(|_| command_error())?;
         Ok(Self {
             launch: Launch::parse(&command)?,
+            options: options.clone(),
         })
     }
 
@@ -124,6 +126,7 @@ impl AcpBackend {
             &mut signals,
             context.repository_root,
             saved_session,
+            &self.options,
         )
         .await
         {
@@ -151,6 +154,7 @@ async fn establish_session(
     signals: &mut OwnerSignals,
     cwd: &Path,
     saved_session: Option<&str>,
+    options: &AgentRunOptions,
 ) -> io::Result<(StdioClient, String)> {
     let stdin = process
         .take_stdin()
@@ -162,7 +166,7 @@ async fn establish_session(
     let capabilities = signals.startup("initialize", client.initialize()).await?;
     let Some(session_id) = saved_session else {
         let id = signals
-            .startup("session/new", client.new_session(cwd))
+            .startup("session/new", client.new_session(cwd, options))
             .await?;
         return Ok((client, id));
     };
@@ -170,7 +174,10 @@ async fn establish_session(
         .require_resume()
         .map_err(|error| stage("session/resume", error))?;
     signals
-        .startup("session/resume", client.resume_session(session_id, cwd))
+        .startup(
+            "session/resume",
+            client.resume_session(session_id, cwd, options),
+        )
         .await?;
     Ok((client, session_id.to_owned()))
 }

@@ -353,7 +353,7 @@ impl AgentRunOptions {
         if self.model.is_some() || self.reasoning_effort.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--model and --reasoning-effort are only supported with --system claude, codex, or pi",
+                "--model and --reasoning-effort are only supported with --system acp, claude, codex, or pi",
             ));
         }
         Ok(())
@@ -373,7 +373,7 @@ impl AgentSystem {
             ));
         }
         match self {
-            Self::Acp => options.reject_overrides(),
+            Self::Acp => Ok(()),
             Self::Claude => claude::ClaudeBackend::validate_options(options),
             Self::Codex => codex::CodexBackend::validate_options(options),
             Self::Opencode => opencode::OpencodeBackend::validate_options(options),
@@ -387,7 +387,7 @@ impl AgentSystem {
         }
         match self {
             AgentSystem::Acp => match options {
-                Some(_) => Ok(backend::Backend::Acp(acp::AcpBackend::from_env()?)),
+                Some(options) => Ok(backend::Backend::Acp(acp::AcpBackend::from_env(options)?)),
                 None => Err(acp::active_stop_unsupported()),
             },
             AgentSystem::Opencode => Ok(backend::Backend::Opencode(match options {

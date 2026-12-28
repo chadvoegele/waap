@@ -63,13 +63,32 @@ impl Project {
     }
 
     fn register(&self) {
-        assert_ok(
-            self.cli()
-                .args(["agent", "new", "--system=acp", "--name=acp-test"])
-                .output()
-                .unwrap(),
-        );
+        self.register_with_options(None, None);
+    }
+
+    fn register_with_options(&self, model: Option<&str>, effort: Option<&str>) {
+        let mut command = self.cli();
+        command.args(["agent", "new", "--system=acp", "--name=acp-test"]);
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+        if let Some(effort) = effort {
+            command.args(["--reasoning-effort", effort]);
+        }
+        assert_ok(command.output().unwrap());
         self.assert_record("ready", None);
+        let record = fs::read_to_string(self.record()).unwrap();
+        match model {
+            Some(model) => assert!(record.contains(&format!("model = \"{model}\"")), "{record}"),
+            None => assert!(!record.contains("model ="), "{record}"),
+        }
+        match effort {
+            Some(effort) => assert!(
+                record.contains(&format!("reasoning_effort = \"{effort}\"")),
+                "{record}"
+            ),
+            None => assert!(!record.contains("reasoning_effort ="), "{record}"),
+        }
     }
 
     fn record(&self) -> PathBuf {
@@ -113,6 +132,18 @@ impl Project {
     }
 
     fn launch_turn(&self, turn: &str, mode: &str, cwd: &Path, task: &str, delivery: &str) -> Owner {
+        self.launch_turn_with_config(turn, mode, None, cwd, task, delivery)
+    }
+
+    fn launch_turn_with_config(
+        &self,
+        turn: &str,
+        mode: &str,
+        config: Option<&str>,
+        cwd: &Path,
+        task: &str,
+        delivery: &str,
+    ) -> Owner {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-acp-server.py");
         let script = self.file("script with spaces.py");
@@ -124,8 +155,8 @@ impl Project {
             r#"python3 '{}' quoted\ words '' $HOME ; * $(id)"#,
             script.display()
         );
-        let child = self
-            .cli()
+        let mut command = self.cli();
+        command
             .current_dir(cwd)
             .env("WAAP_ACP_COMMAND", launch)
             .env("FAKE_ACP_ROOT", self.scratch.path())
@@ -136,9 +167,11 @@ impl Project {
             .args(["agent", "prompt", "--agent-id", ID, "--delivery", delivery])
             .stdin(File::open(self.file("task")).unwrap())
             .stdout(File::create(self.file("stdout")).unwrap())
-            .stderr(File::create(self.file("stderr")).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(File::create(self.file("stderr")).unwrap());
+        if let Some(config) = config {
+            command.env("FAKE_ACP_CONFIG", config);
+        }
+        let child = command.spawn().unwrap();
         Owner {
             child,
             artifacts: self.scratch.path().to_owned(),
@@ -289,26 +322,32 @@ fn registration_and_invalid_commands_do_not_launch_or_claim() {
                 "WAAP_ACP_COMMAND",
                 format!("touch '{}'", sentinel.display()),
             )
-            .args(["agent", "new", "--system=acp", "--name=sentinel"])
+            .args([
+                "agent",
+                "new",
+                "--system=acp",
+                "--name=sentinel",
+                "--model=gemini-4-neon",
+                "--reasoning-effort=high",
+            ])
             .output()
             .unwrap(),
     );
     assert!(!sentinel.exists());
+    let sentinel_record =
+        fs::read_to_string(project.state.join("agents/aa-sentinel/agent.md")).unwrap();
+    assert!(sentinel_record.contains("system = \"acp\""));
+    assert!(sentinel_record.contains("model = \"gemini-4-neon\""));
+    assert!(sentinel_record.contains("reasoning_effort = \"high\""));
+    assert!(!sentinel_record.contains("session_id"));
+    assert_ok(project.cli().arg("check").output().unwrap());
     assert_rejected(
         project
             .cli()
-            .args(["agent", "new", "--system=acp", "--model=example"])
+            .args(["agent", "new", "--system=acp", "--model= "])
             .output()
             .unwrap(),
-        "only supported with --system claude, codex, or pi",
-    );
-    assert_rejected(
-        project
-            .cli()
-            .args(["agent", "new", "--system=acp", "--reasoning-effort=high"])
-            .output()
-            .unwrap(),
-        "only supported with --system claude, codex, or pi",
+        "model must not be empty",
     );
 
     assert_invalid_commands_rejected(&project);
@@ -662,8 +701,12 @@ fn retain_session_on_resume_spawn_failure() {
 }
 
 fn prepare_resume(status: &str) -> Project {
+    prepare_resume_with_options(status, None, None)
+}
+
+fn prepare_resume_with_options(status: &str, model: Option<&str>, effort: Option<&str>) -> Project {
     let project = Project::new();
-    project.register();
+    project.register_with_options(model, effort);
     let session = SESSION;
     let contents = fs::read_to_string(project.record()).unwrap().replace(
         "status = \"ready\"\n",
@@ -848,6 +891,306 @@ fn owner_signals_interrupt_startup_and_active_transport_and_reap_the_child() {
             in_prompt.then_some(SESSION),
         );
         assert_eq!(project.received().len(), count);
+        project.assert_cleaned_up();
+    }
+}
+
+fn set_config_calls(project: &Project) -> Vec<(String, String)> {
+    project
+        .received()
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/set_config_option")
+        .map(|frame| {
+            assert_eq!(frame["params"]["sessionId"], SESSION);
+            (
+                frame["params"]["configId"].as_str().unwrap().to_owned(),
+                frame["params"]["value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn request_methods(project: &Project) -> Vec<String> {
+    project
+        .received()
+        .into_iter()
+        .filter_map(|frame| frame["method"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn applies_model_and_effort_on_fresh_and_reapplies_after_resume_reset() {
+    let project = Project::new();
+    project.register_with_options(Some("gemini-4-neon"), Some("high"));
+
+    let first = project.launch_turn_with_config(
+        "new",
+        "completed",
+        Some("reset"),
+        &project.repo,
+        TASK,
+        "start",
+    );
+    finish_streamed_turn(&project, first, "completed");
+    assert_eq!(
+        request_methods(&project),
+        [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/prompt",
+        ]
+    );
+    assert_eq!(
+        set_config_calls(&project),
+        [
+            ("selected_model".to_owned(), "gemini-4-neon".to_owned()),
+            ("thinking_level".to_owned(), "high".to_owned()),
+        ]
+    );
+
+    fs::remove_file(project.file("received")).unwrap();
+    let second = project.launch_turn_with_config(
+        "resume",
+        "completed",
+        Some("reset"),
+        &project.repo,
+        "Follow-up turn",
+        "asap",
+    );
+    finish_streamed_turn(&project, second, "completed");
+    assert_eq!(
+        request_methods(&project),
+        [
+            "initialize",
+            "session/resume",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/prompt",
+        ]
+    );
+    assert_eq!(
+        set_config_calls(&project),
+        [
+            ("selected_model".to_owned(), "gemini-4-neon".to_owned()),
+            ("thinking_level".to_owned(), "high".to_owned()),
+        ]
+    );
+    project.assert_launches_cleaned_up(2);
+}
+
+#[test]
+fn applies_explicit_overrides_even_when_current_value_already_matches() {
+    for (turn, model, effort, expected_calls) in [
+        (
+            "new",
+            Some("gemini-4-flash"),
+            Some("medium"),
+            vec![
+                ("selected_model".to_owned(), "gemini-4-flash".to_owned()),
+                ("thinking_level".to_owned(), "medium".to_owned()),
+            ],
+        ),
+        (
+            "resume",
+            Some("gemini-4-flash"),
+            Some("medium"),
+            vec![
+                ("selected_model".to_owned(), "gemini-4-flash".to_owned()),
+                ("thinking_level".to_owned(), "medium".to_owned()),
+            ],
+        ),
+        (
+            "new",
+            None,
+            Some("medium"),
+            vec![("thinking_level".to_owned(), "medium".to_owned())],
+        ),
+    ] {
+        let project = if turn == "resume" {
+            prepare_resume_with_options("completed", model, effort)
+        } else {
+            let project = Project::new();
+            project.register_with_options(model, effort);
+            project
+        };
+        let owner = project.launch_turn_with_config(
+            turn,
+            "completed",
+            Some("reset"),
+            &project.repo,
+            TASK,
+            "start",
+        );
+        finish_streamed_turn(&project, owner, "completed");
+        assert_eq!(set_config_calls(&project), expected_calls);
+        project.assert_cleaned_up();
+    }
+}
+
+#[test]
+fn refreshes_config_options_for_effort_dependent_on_model() {
+    let unlocked = Project::new();
+    unlocked.register_with_options(Some("gemini-4-neon"), Some("high"));
+    let owner = unlocked.launch_turn_with_config(
+        "new",
+        "completed",
+        Some("model-unlocks-effort"),
+        &unlocked.repo,
+        TASK,
+        "start",
+    );
+    finish_streamed_turn(&unlocked, owner, "completed");
+    assert_eq!(
+        set_config_calls(&unlocked),
+        [
+            ("selected_model".to_owned(), "gemini-4-neon".to_owned()),
+            ("neon_thought".to_owned(), "high".to_owned()),
+        ]
+    );
+    unlocked.assert_cleaned_up();
+
+    let removed = Project::new();
+    removed.register_with_options(Some("no-effort-model"), Some("high"));
+    let (exit, _, stderr) = removed
+        .launch_turn_with_config(
+            "new",
+            "completed",
+            Some("model-removes-effort"),
+            &removed.repo,
+            TASK,
+            "start",
+        )
+        .finish();
+    assert!(
+        !exit.success()
+            && stderr.contains("acp session/new: session/set_config_option:")
+            && stderr.contains("does not advertise a selectable thought_level config option"),
+        "{stderr}"
+    );
+    assert_eq!(
+        request_methods(&removed),
+        ["initialize", "session/new", "session/set_config_option"]
+    );
+    removed.assert_record("failed", None);
+    assert!(removed.file("closed").exists());
+    removed.assert_cleaned_up();
+}
+
+#[test]
+fn config_option_failures_abort_before_prompt_sanitize_errors_and_reap() {
+    for (turn, model, effort, config, detail, expected_sets) in [
+        (
+            "new",
+            Some("gemini-4-neon"),
+            None,
+            Some("missing-config"),
+            "does not advertise a selectable model config option",
+            0,
+        ),
+        (
+            "resume",
+            Some("gemini-4-neon"),
+            None,
+            Some("missing-config"),
+            "does not advertise a selectable model config option",
+            0,
+        ),
+        (
+            "new",
+            Some("unsupported-model"),
+            Some("high"),
+            Some("reset"),
+            "server returned JSON-RPC error -32602",
+            1,
+        ),
+        (
+            "resume",
+            Some("unsupported-model"),
+            Some("high"),
+            Some("reset"),
+            "server returned JSON-RPC error -32602",
+            1,
+        ),
+        (
+            "new",
+            Some("gemini-4-neon"),
+            Some("high"),
+            Some("mismatch-model"),
+            "server did not apply model value \"gemini-4-neon\"",
+            2,
+        ),
+    ] {
+        let project = if turn == "resume" {
+            prepare_resume_with_options("completed", model, effort)
+        } else {
+            let project = Project::new();
+            project.register_with_options(model, effort);
+            project
+        };
+        let (exit, _, stderr) = project
+            .launch_turn_with_config(turn, "completed", config, &project.repo, TASK, "start")
+            .finish();
+        let expected_stage = if turn == "resume" {
+            "acp session/resume: session/set_config_option:"
+        } else {
+            "acp session/new: session/set_config_option:"
+        };
+        assert!(
+            !exit.success() && stderr.contains(expected_stage) && stderr.contains(detail),
+            "{turn}/{config:?}: {stderr}"
+        );
+        assert!(!stderr.contains("private"), "{turn}/{config:?}: {stderr}");
+        assert!(!request_methods(&project)
+            .iter()
+            .any(|method| method == "session/prompt"));
+        assert_eq!(set_config_calls(&project).len(), expected_sets);
+        project.assert_record("failed", (turn == "resume").then_some(SESSION));
+        assert!(project.file("closed").exists(), "{turn}/{config:?}");
+        project.assert_cleaned_up();
+    }
+}
+
+#[test]
+fn owner_signal_interrupts_set_config_option_and_reaps_child() {
+    for turn in ["new", "resume"] {
+        let project = if turn == "resume" {
+            prepare_resume_with_options("completed", Some("gemini-4-neon"), Some("high"))
+        } else {
+            let project = Project::new();
+            project.register_with_options(Some("gemini-4-neon"), Some("high"));
+            project
+        };
+        let owner = project.launch_turn_with_config(
+            turn,
+            "completed",
+            Some("hold-set-config"),
+            &project.repo,
+            TASK,
+            "start",
+        );
+        wait_for("session/set_config_option received", || {
+            fs::read_to_string(project.file("received"))
+                .is_ok_and(|frames| frames.matches('\n').count() == 3)
+        });
+        owner.signal(libc::SIGTERM);
+        let (exit, _, stderr) = owner.finish();
+        assert!(!exit.success(), "{turn}: {stderr}");
+        let stage = if turn == "resume" {
+            "session/resume"
+        } else {
+            "session/new"
+        };
+        assert!(
+            stderr.contains(&format!("acp {stage}: startup interrupted")),
+            "{turn}: {stderr}"
+        );
+        project.assert_record("failed", (turn == "resume").then_some(SESSION));
+        assert_eq!(
+            request_methods(&project),
+            ["initialize", stage, "session/set_config_option"]
+        );
         project.assert_cleaned_up();
     }
 }
