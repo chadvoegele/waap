@@ -177,8 +177,9 @@ impl Backend {
     }
     pub(super) async fn abort(&mut self, context: AbortContext<'_>) -> io::Result<AbortOutcome> {
         match self {
-            Self::Acp(_) => Err(acp::active_stop_unsupported()),
-            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => context.stop_live_owner().await,
+            Self::Acp(_) | Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => {
+                context.stop_live_owner().await
+            }
             Self::Opencode(b) => b.abort(context).await,
             #[cfg(test)]
             Self::Fake(b) => b.abort(context).await,

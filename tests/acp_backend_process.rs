@@ -445,13 +445,11 @@ fn streams_matching_text_before_settlement_from_the_invoking_checkout() {
             json!([{"type":"text","text":TASK}])
         );
 
-        assert_active_rejections(&project);
-        for operation in [
+        assert_active_prompt_rejections(&project);
+        assert_control_rejected(
+            &project.socket(),
             json!({"method":"steer","prompt":"ignored"}),
-            json!({"method":"stop"}),
-        ] {
-            assert_control_rejected(&project.socket(), operation);
-        }
+        );
         assert_eq!(project.received(), frames);
         fs::write(project.file("release"), "").unwrap();
         let (exit, stdout, stderr) = owner.finish();
@@ -479,7 +477,7 @@ fn streams_matching_text_before_settlement_from_the_invoking_checkout() {
 fn finish_streamed_turn(project: &Project, owner: Owner, expected_status: &str) {
     wait_for("streamed output", || owner.stdout().ends_with(STREAMED));
     project.assert_record("running", Some(SESSION));
-    assert_active_rejections(project);
+    assert_active_prompt_rejections(project);
     fs::write(project.file("release"), "").unwrap();
     let (exit, stdout, stderr) = owner.finish();
     assert!(exit.success(), "stdout: {stdout}\nstderr: {stderr}");
@@ -744,21 +742,6 @@ fn assert_active_prompt_rejections(project: &Project) {
     assert_eq!(fs::read(project.record()).unwrap(), before);
 }
 
-fn assert_active_rejections(project: &Project) {
-    let before = fs::read(project.record()).unwrap();
-    assert_active_prompt_rejections(project);
-    for args in [
-        vec!["agent", "stop", "--agent-id", ID],
-        vec!["agent", "stop"],
-    ] {
-        assert_rejected(
-            project.cli().args(args).output().unwrap(),
-            "interrupt the owning invocation",
-        );
-    }
-    assert_eq!(fs::read(project.record()).unwrap(), before);
-}
-
 fn assert_control_rejected(socket: &Path, mut request: Value) {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream.set_read_timeout(Some(LIMIT)).unwrap();
@@ -867,11 +850,7 @@ fn owner_signals_interrupt_startup_and_active_transport_and_reap_the_child() {
         });
         let in_prompt = matches!(mode, "hold-prompt" | "blocked-prompt-write");
         project.assert_record("running", in_prompt.then_some(SESSION));
-        if in_prompt {
-            assert_active_rejections(&project);
-        } else {
-            assert_active_prompt_rejections(&project);
-        }
+        assert_active_prompt_rejections(&project);
         owner.signal(signal);
         let (exit, stdout, stderr) = owner.finish();
         assert_eq!(exit.success(), in_prompt, "{mode}: {stdout}\n{stderr}");
@@ -1196,6 +1175,119 @@ fn owner_signal_interrupts_set_config_option_and_reaps_child() {
 }
 
 #[test]
+fn targeted_and_all_agent_stop_cancel_then_allow_resume() {
+    for targeted in [true, false] {
+        let project = Project::new();
+        project.register();
+        assert_ok(
+            project
+                .cli()
+                .args(["agent", "new", "--name=idle"])
+                .output()
+                .unwrap(),
+        );
+        let owner = project.launch("stop-cancelled", &project.repo, TASK, "start");
+        wait_for("streamed output", || owner.stdout().ends_with(STREAMED));
+        assert_active_prompt_rejections(&project);
+        let mut stop = project.cli();
+        stop.args(["agent", "stop"]);
+        if targeted {
+            stop.args(["--agent-id", ID]);
+        }
+        let stop = thread::spawn(move || stop.output().unwrap());
+        wait_for("cancel notification", || project.received().len() == 7);
+        assert_eq!(
+            project.received()[6],
+            json!({
+                "jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":SESSION}
+            })
+        );
+        project.assert_record("running", Some(SESSION));
+        assert!(
+            !stop.is_finished(),
+            "stop returned before the prompt response"
+        );
+        assert_control_rejected(
+            &project.socket(),
+            json!({"method":"steer","prompt":"ignored"}),
+        );
+        assert_rejected(
+            project
+                .cli()
+                .args(["agent", "stop", "--agent-id", ID])
+                .output()
+                .unwrap(),
+            "ACP cancellation is already pending",
+        );
+        assert_ok(
+            project
+                .cli()
+                .args(["agent", "new", "--name=while-cancelling"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(project.received().len(), 7);
+        fs::write(project.file("release"), "").unwrap();
+        let report: Value =
+            serde_json::from_slice(&assert_ok(stop.join().unwrap()).stdout).unwrap();
+        assert_eq!(report["stopped_agents"].as_array().unwrap().len(), 1);
+        assert_eq!(report["stopped_agents"][0]["agent_id"], ID);
+        assert_eq!(
+            report["stopped_agents"][0]["metadata"]["session_id"],
+            SESSION
+        );
+        let (exit, stdout, stderr) = owner.finish();
+        assert!(exit.success(), "{stdout}\n{stderr}");
+        project.assert_record("aborted", Some(SESSION));
+        assert!(project.file("closed").exists());
+        project.assert_cleaned_up();
+
+        fs::remove_file(project.file("received")).unwrap();
+        let followup = "Follow-up after agent stop";
+        let resumed = project.launch_resume("completed", &project.repo, followup, "asap");
+        finish_streamed_turn(&project, resumed, "completed");
+        assert_turn_requests(&project, "session/resume", followup);
+        project.assert_launches_cleaned_up(2);
+    }
+}
+
+#[test]
+fn stop_does_not_report_cancellation_for_normal_completion_or_errors() {
+    for (mode, status, detail) in [
+        (
+            "stop-completed",
+            "completed",
+            "finished without cancellation",
+        ),
+        ("stop-error", "failed", "ACP did not confirm cancellation"),
+        (
+            "stop-malformed",
+            "failed",
+            "ACP did not confirm cancellation",
+        ),
+        ("stop-eof", "failed", "ACP did not confirm cancellation"),
+    ] {
+        let project = Project::new();
+        project.register();
+        let owner = project.launch(mode, &project.repo, TASK, "start");
+        wait_for("streamed output", || owner.stdout().ends_with(STREAMED));
+        assert_rejected(
+            project
+                .cli()
+                .args(["agent", "stop", "--agent-id", ID])
+                .output()
+                .unwrap(),
+            detail,
+        );
+        let (exit, stdout, stderr) = owner.finish();
+        assert_eq!(exit.success(), status == "completed", "{stdout}\n{stderr}");
+        assert!(!stderr.contains("private RPC error text"), "{stderr}");
+        project.assert_record(status, Some(SESSION));
+        project.assert_cleaned_up();
+    }
+}
+
+#[test]
 fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_errors() {
     let project = prepare_resume("running");
     let before = fs::read(project.record()).unwrap();
@@ -1221,7 +1313,7 @@ fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_e
     );
     fs::set_permissions(project.file("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Existing stale socket and dangling symlink fall through to original ACP unsupported stop.
+    // Stale sockets and dangling symlinks do not trigger the missing socket fallback.
     let socket = project.socket();
     fs::create_dir_all(socket.parent().unwrap()).unwrap();
     drop(std::os::unix::net::UnixDatagram::bind(&socket).unwrap());
@@ -1231,7 +1323,7 @@ fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_e
             .args(["agent", "stop", "--agent-id", ID])
             .output()
             .unwrap(),
-        "interrupt the owning invocation",
+        "stale endpoint",
     );
     assert_eq!(fs::read(project.record()).unwrap(), before);
     fs::remove_file(&socket).unwrap();
@@ -1243,7 +1335,7 @@ fn stop_aborts_running_acp_with_missing_socket_and_preserves_stale_and_runtime_e
             .args(["agent", "stop", "--agent-id", ID])
             .output()
             .unwrap(),
-        "interrupt the owning invocation",
+        "cannot connect",
     );
     assert_eq!(fs::read(project.record()).unwrap(), before);
     fs::remove_file(&socket).unwrap();

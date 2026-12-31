@@ -386,10 +386,10 @@ impl AgentSystem {
             self.validate_options(options)?;
         }
         match self {
-            AgentSystem::Acp => match options {
-                Some(options) => Ok(backend::Backend::Acp(acp::AcpBackend::from_env(options)?)),
-                None => Err(acp::active_stop_unsupported()),
-            },
+            AgentSystem::Acp => Ok(backend::Backend::Acp(match options {
+                Some(options) => acp::AcpBackend::from_env(options)?,
+                None => acp::AcpBackend::default(),
+            })),
             AgentSystem::Opencode => Ok(backend::Backend::Opencode(match options {
                 Some(_) => opencode::OpencodeBackend::from_env()?,
                 None => opencode::OpencodeBackend::default(),

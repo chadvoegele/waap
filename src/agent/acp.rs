@@ -12,7 +12,6 @@ use tokio::sync::mpsc::Receiver;
 use super::backend::{AgentSessionRun, RunOutcome, Runner, StartContext};
 use super::commands::Command;
 use super::process::{collapse_errors, AgentProcess};
-use super::unsupported_commands::await_with_unsupported_commands;
 use super::{AgentRunOptions, AgentStatus};
 use crate::cli::Delivery;
 use rpc::Client;
@@ -75,19 +74,13 @@ pub(super) fn validate_delivery(
     }
 }
 
-pub(super) fn active_stop_unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "acp: cannot stop an active turn here; interrupt the owning invocation",
-    )
-}
-
 fn stage(stage: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("acp {stage}: {error}"))
 }
 
+#[derive(Default)]
 pub(super) struct AcpBackend {
-    launch: Launch,
+    launch: Option<Launch>,
     options: AgentRunOptions,
 }
 
@@ -95,7 +88,7 @@ impl AcpBackend {
     pub(super) fn from_env(options: &AgentRunOptions) -> io::Result<Self> {
         let command = std::env::var("WAAP_ACP_COMMAND").map_err(|_| command_error())?;
         Ok(Self {
-            launch: Launch::parse(&command)?,
+            launch: Some(Launch::parse(&command)?),
             options: options.clone(),
         })
     }
@@ -106,11 +99,12 @@ impl AcpBackend {
         saved_session: Option<&str>,
         receiver: Receiver<Command>,
     ) -> io::Result<AgentSessionRun> {
+        let launch = self.launch.as_ref().ok_or_else(command_error)?;
         let mut signals =
             OwnerSignals::register().map_err(|error| stage("register signals", error))?;
-        let mut command = tokio::process::Command::new(&self.launch.program);
+        let mut command = tokio::process::Command::new(&launch.program);
         command
-            .args(&self.launch.args)
+            .args(&launch.args)
             .current_dir(context.repository_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -232,14 +226,11 @@ pub(super) struct AcpRunner {
 impl AcpRunner {
     pub(super) async fn run(&mut self, receiver: Receiver<Command>) -> io::Result<RunOutcome> {
         let client = self.client.as_mut().expect("run before cleanup");
-        let turn = async {
-            self.signals
-                .race(client.prompt(&self.session_id, &self.prompt))
-                .await
-                .unwrap_or(Ok(RunOutcome::Aborted))
-                .map_err(|error| stage("session/prompt", error))
-        };
-        await_with_unsupported_commands(turn, receiver, "acp").await
+        self.signals
+            .race(client.prompt(&self.session_id, &self.prompt, receiver))
+            .await
+            .unwrap_or(Ok(RunOutcome::Aborted))
+            .map_err(|error| stage("session/prompt", error))
     }
 
     pub(super) async fn cleanup(&mut self) -> io::Result<()> {
