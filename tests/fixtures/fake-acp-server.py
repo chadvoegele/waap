@@ -181,6 +181,30 @@ def create_session():
     return True
 
 
+def settle_after_cancel(prompt):
+    response = json.dumps(dict(jsonrpc='2.0', id=prompt['id'], result={'stopReason': 'cancelled'}))
+    if mode == 'stop-cancelled':
+        # Leave an incomplete response in stdout while the owner handles stop.
+        print(response[:15], end='', flush=True)
+    cancel = expect('session/cancel')
+    assert cancel == {'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': session}}
+    if mode == 'stop-eof':
+        return
+    if mode == 'stop-error':
+        send(id=prompt['id'], error={'code': -32001, 'message': 'private RPC error text'})
+    elif mode == 'stop-malformed':
+        send(id=prompt['id'] + 1, result={'stopReason': 'cancelled'})
+    elif mode == 'stop-completed':
+        send(id=prompt['id'], result={'stopReason': 'end_turn'})
+    else:
+        deadline = time.monotonic() + 15
+        while not (root / 'release').exists():
+            assert time.monotonic() < deadline, 'test failed to release final response'
+            time.sleep(0.01)
+        print(response[15:], flush=True)
+    finish()
+
+
 def main():
     log('launches', {'pid': os.getpid(), 'cwd': os.getcwd(), 'args': sys.argv[1:],
                      'inherited': os.environ.get('FAKE_ACP_INHERITED')})
@@ -247,6 +271,9 @@ def main():
     update(session, 'agent_message_chunk', {'type': 'image', 'data': 'AA==', 'mimeType': 'image/png'})
     text(session, 'agent_message_chunk', ' §first  ')
     text(session, 'agent_message_chunk', 'second雪 ')
+    if mode.startswith('stop-'):
+        settle_after_cancel(prompt)
+        return
     if mode == 'hold-prompt':
         hang()
     if mode in ('completed', 'cancelled'):

@@ -1,7 +1,7 @@
 +++
 status = "draft"
 created = 2026-11-28
-last_update = 2026-12-27
+last_update = 2026-12-31
 +++
 
 # ACP backend
@@ -19,12 +19,13 @@ This specification builds on [agent prompt delivery](agent-turns.md). The `acp` 
 - Select `acp` and set its launch command through `WAAP_ACP_COMMAND`.
 - Persist optional `--model` and `--reasoning-effort` on `agent new` and apply them through ACP `configOptions` and `session/set_config_option` before prompting on both fresh and resumed turns.
 - Launch the command over stdio, create a fresh session or resume a saved session when the server advertises `sessionCapabilities.resume`, and stream prompt turns.
+- Stop active ACP turns through the owning invocation and preserve the session ID for follow-up turns.
 
 ## Non-goals
 
 - Configuration files and custom backend names.
 - Vendor-specific ACP model or reasoning-effort environment variables or legacy model-selection fallbacks such as `session/set_model`.
-- `session/load` (history replay), live steering, queueing, or ACP cancellation.
+- `session/load` (history replay), live steering, or queueing.
 - Silent fallback to `session/new` when resume is unsupported or fails.
 - Remote transports, pooled servers, or WAAP-managed authentication or MCP configuration for ACP.
 - Interactive permissions or WAAP-provided filesystem and terminal capabilities.
@@ -64,7 +65,21 @@ Prompt + record → Claim turn → Launch server → initialize
 4. For a fresh session, persist the returned `sessionId` before sending `session/prompt` with the supplied text as a text content block. Stream assistant text from matching `session/update` notifications during `session/prompt` through WAAP's normal prompt output. Wait for the matching `session/prompt` response to settle the turn; streamed text alone does not indicate success. The ACP client must not advertise filesystem or terminal capabilities. If the server requests permission, reply with the ACP `cancelled` outcome rather than approving or blocking on user input.
 5. Apply the shared lifecycle: a normal prompt result completes the turn; a cancelled result or handled owner signal during `session/prompt` aborts it. Missing `sessionCapabilities.resume`, `session/resume` failures (including a mismatched returned `sessionId`), `session/set_config_option` or `configOptions` failures, spawn errors, incompatible protocol versions, RPC errors, malformed messages, or EOF before the prompt response fail the turn while retaining any previously persisted `session_id`. Report which backend and stage failed. Do not retry or create a replacement session. Close the transport and reap the child after settlement, including on errors and handled interruption; terminate it if closing stdin does not make it exit promptly.
 
-Explicit steering, `asap` on an active ACP turn, prompts on `completed` or `aborted` ACP records without a saved session ID, prompts on `ready` ACP records with a pre-existing session ID, and prompts on `failed` ACP records must return an error without starting another server, sending another prompt, or altering the record. Stopping a `ready` ACP agent uses the shared transition and leaves no session ID to resume. Active ACP turns can be interrupted at the owning invocation; when an ACP agent's expected control socket exists, `agent stop` reports active ACP stop as unsupported rather than marking the turn aborted. When a running ACP agent's expected control socket is absent (`ENOENT`), `agent stop` marks the record `aborted` via the existing metadata check without requiring `WAAP_ACP_COMMAND` (tradeoff: an absent socket can occur during startup, and updating metadata does not terminate any process). Existing sockets and invalid runtime configuration fail without changing state.
+Explicit steering, `asap` on an active ACP turn, prompts on `completed` or `aborted` ACP records without a saved session ID, prompts on `ready` ACP records with a pre-existing session ID, and prompts on `failed` ACP records must return an error without starting another server, sending another prompt, or altering the record.
+
+### Stopping a turn
+
+```text
+agent stop → Control socket → Turn owner → session/cancel notification
+                                 ↑                   ↓
+       Persist and reap ← Prompt response ← Running ACP server
+```
+
+- `agent stop --agent-id <id>` targets one agent; omitting the ID targets running agents. Stopping a `ready` ACP agent uses the shared transition and leaves no session ID to resume.
+- For a live ACP owner, route stop over the control socket without starting a new server or reading `WAAP_ACP_COMMAND`. After sending `session/prompt`, the owner must send a newline-delimited JSON-RPC notification on the same transport: `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"<active ID>"}}`. There is no `id` and no separate cancel response.
+- Confirm stop only when the matching prompt response returns `stopReason: "cancelled"`. The owner must persist `aborted`, retain `session_id`, and close the transport and reap the child. The stop caller does not write terminal state; its reply may arrive before cleanup and persistence finish.
+- If the prompt finishes normally during stop, persist `completed` and do not report cancellation. Reject expired stop requests without sending a notification, and reject duplicates while cancellation is pending. If cancellation cannot be confirmed due to a write failure, invalid response, RPC error, EOF, or expiry of the control deadline after dispatch, report an error rather than claiming acceptance; fail the turn and clean up. Direct signals to the owner retain their existing behavior.
+- If a running agent's expected socket is absent (`ENOENT`), keep the shared metadata-only transition to `aborted`. The socket may be absent during startup, and this transition does not terminate any process. Stale existing sockets and invalid runtime configuration fail without changing state.
 
 ## Verification
 
@@ -74,4 +89,5 @@ Explicit steering, `asap` on an active ACP turn, prompts on `completed` or `abor
 - Verify negative `configOptions` paths: missing `configOptions`, unsupported category, malformed `configOptions`, server RPC rejection for unsupported values, mismatched `currentValue` (including when setting `thought_level` resets `model`), EOF, and startup signal interruption fail clearly before `session/prompt` without leaking untrusted server text, reap the child, and retain only previously persisted `session_id`s.
 - Verify follow-up prompts on `completed` and `aborted` ACP agents with a saved session ID using both `--delivery=start` and `asap`, including when launched from a different checkout or linked worktree. Verify `initialize` checks `agentCapabilities.sessionCapabilities.resume` (`{}` counts), sends `session/resume` with `sessionId`, `cwd`, and `mcpServers: []` before `session/prompt`, and retains the saved `session_id`.
 - Verify negative resume paths: missing, `null`, `false`, or `loadSession`-only capabilities fail clearly before sending `session/resume`; `session/resume` RPC errors, malformed or non-object results, mismatched returned `sessionId`, early EOF, bind failures, and startup interrupts fail the turn, reap the child, retain the saved `session_id`, and never call `session/new`, `session/load`, or `session/prompt`.
-- Verify steering, stopping an active ACP turn, sessionless `completed` or `aborted` follow-ups, `ready` records with a session ID, and `failed` records with a saved session ID fail without changing state or starting another server.
+- Verify targeted and all-agent stop use the existing transport and exact notification envelope, wait for the matching cancelled prompt result, preserve the session ID, clean up, and allow resume. Verify natural completion, unconfirmed cancellation, duplicate or expired requests, and stale or missing sockets do not falsely acknowledge a live cancellation.
+- Verify steering, sessionless `completed` or `aborted` follow-ups, `ready` records with a session ID, and `failed` records with a saved session ID fail without changing state or starting another server.

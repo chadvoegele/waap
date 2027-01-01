@@ -87,7 +87,9 @@ waap agent stop --agent-id aa-file-picker-implementer
 
 Without `--delivery`, the default `asap` starts a turn if possible or steers the active turn. Use `start` or `steer` explicitly when only one is intended.
 
-After the turn ends, resume a session by sending another `waap agent prompt` with the same agent ID.
+Omit `--agent-id` from `waap agent stop` to target all running agents. ACP supports stop but not steering. To stop a live ACP turn, WAAP asks the running server to cancel and waits for a `cancelled` prompt result. The stop command does not need `WAAP_ACP_COMMAND`.
+
+After the turn ends, resume a session by sending another `waap agent prompt` with the same agent ID. For ACP, the server must support `session/resume`.
 
 ## `waap` Loop
 

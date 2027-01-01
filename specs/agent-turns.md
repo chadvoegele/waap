@@ -1,7 +1,7 @@
 +++
 status = "final"
 created = 2026-11-26
-last_update = 2026-12-27
+last_update = 2026-12-31
 +++
 
 # Agent prompt delivery
@@ -91,7 +91,7 @@ Each WAAP process that starts a run owns it until settlement. An explicit follow
 | `running` | `agent stop` or an interrupt cancels the active turn before it completes normally. | `aborted` |
 | `running` | Backend startup or turn execution fails. | `failed` |
 
-WAAP must claim `running` atomically under the shared state directory lock before starting backend work. Only one invocation may own a turn. Release the lock before backend work or waits on the live owner. Record changes use the existing atomic writes; these commands must not modify Git state or report commit hashes. The invocation that starts a turn stays attached through cleanup and persists the backend outcome. Stopping a `ready` agent leaves no session to resume. `agent stop` without an ID targets only `running` agents. For socket-controlled backends (`acp`, `claude`, `codex`, and `pi`), when a `running` agent's expected control socket is absent (`ENOENT`), `agent stop` marks the record `aborted` through the existing metadata check; an absent socket can occur during startup before socket binding, and this metadata update does not kill any process. Stale existing sockets and invalid runtime configuration still fail without changing state.
+WAAP must claim `running` atomically under the shared state directory lock before starting backend work. Only one invocation may own a turn. Release the lock before backend work or waits on the live owner. Record changes use the existing atomic writes; these commands must not modify Git state or report commit hashes. The invocation that starts a turn stays attached through cleanup and persists the backend outcome. Stopping a `ready` agent leaves no session to resume. `agent stop` without an ID targets only `running` agents. For socket-controlled backends (`acp`, `claude`, `codex`, and `pi`), when a `running` agent's expected control socket is absent (`ENOENT`), `agent stop` marks the record `aborted` through the existing metadata check; an absent socket can occur during startup before socket binding, and this metadata update does not kill any process. Stale existing sockets and invalid runtime configuration still fail without changing state. A live [ACP](acp-backend.md#stopping-a-turn) owner confirms stop only after receiving a cancelled prompt result.
 
 Rejected commands do not change status; `failed` has no outgoing transition in this release. Only lifecycle commands may write the status and session ID.
 

@@ -1,10 +1,13 @@
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc::Receiver;
 
-use super::{AgentRunOptions, RunOutcome};
+use super::super::commands::{Command, CommandError, CommandRequest};
+use super::{stage, AgentRunOptions, RunOutcome};
 
 pub(super) struct ServerCapabilities {
     session_resume: bool,
@@ -43,7 +46,6 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             .request(
                 "initialize",
                 json!({"protocolVersion":PROTOCOL_VERSION, "clientCapabilities":{}}),
-                None,
             )
             .await?;
         if result["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
@@ -63,7 +65,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
     ) -> io::Result<String> {
         let cwd = encode_cwd_as_utf8(cwd)?;
         let result = self
-            .request("session/new", json!({"cwd":cwd, "mcpServers":[]}), None)
+            .request("session/new", json!({"cwd":cwd, "mcpServers":[]}))
             .await?;
         let session_id = result["sessionId"]
             .as_str()
@@ -86,7 +88,6 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
             .request(
                 "session/resume",
                 json!({"sessionId":session, "cwd":cwd, "mcpServers":[]}),
-                None,
             )
             .await?;
         let object = result
@@ -139,7 +140,6 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
                 .request(
                     "session/set_config_option",
                     json!({"sessionId":session, "configId":id, "value":value}),
-                    None,
                 )
                 .await?;
             if !response.is_object() || !response["configOptions"].is_array() {
@@ -159,46 +159,128 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         Ok(())
     }
 
-    pub(super) async fn prompt(&mut self, session: &str, text: &str) -> io::Result<RunOutcome> {
-        let result = self
-            .request(
+    pub(super) async fn prompt(
+        &mut self,
+        session: &str,
+        text: &str,
+        mut commands: Receiver<Command>,
+    ) -> io::Result<RunOutcome> {
+        let id = self
+            .send_request(
                 "session/prompt",
                 json!({"sessionId":session, "prompt":[{"type":"text", "text":text}]}),
-                Some(session),
             )
             .await?;
-        match result["stopReason"].as_str() {
-            Some("cancelled") => Ok(RunOutcome::Aborted),
-            Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => {
-                Ok(RunOutcome::Completed)
+        let mut bytes = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                frame = self.read_frame(&mut bytes) => {
+                    if let Some(result) = self.handle_frame(frame?, id, Some(session)).await? {
+                        return decode_prompt_result(result);
+                    }
+                }
+                Some(command) = commands.recv() => match command {
+                    Command::Steer { mut request, .. } => reject_steer(&mut request),
+                    Command::Stop(mut request) if Instant::now() >= request.deadline => {
+                        request.respond(Err(reject_stop("timeout", "ACP stop expired before dispatch")));
+                    }
+                    Command::Stop(request) => {
+                        return self.cancel_prompt(id, session, &mut bytes, commands, request).await;
+                    }
+                }
             }
-            _ => Err(invalid("expected an ACP v1 stopReason")),
         }
     }
 
-    async fn request(
+    async fn cancel_prompt(
         &mut self,
-        method: &str,
-        params: Value,
-        session: Option<&str>,
-    ) -> io::Result<Value> {
+        id: u64,
+        session: &str,
+        bytes: &mut Vec<u8>,
+        mut commands: Receiver<Command>,
+        mut request: CommandRequest,
+    ) -> io::Result<RunOutcome> {
+        let settle = tokio::time::timeout_at(request.deadline.into(), async {
+            self.send(
+                json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":session}}),
+            )
+            .await
+            .map_err(|error| stage("session/cancel", error))?;
+            decode_prompt_result(self.read_response(bytes, id, Some(session)).await?)
+        });
+        tokio::pin!(settle);
+        let outcome = loop {
+            tokio::select! {
+                result = &mut settle => break result.unwrap_or_else(|_| {
+                    Err(io::Error::new(io::ErrorKind::TimedOut,
+                        "timed out sending session/cancel or waiting for the prompt response"))
+                }),
+                Some(command) = commands.recv() => match command {
+                    Command::Steer { mut request, .. } => reject_steer(&mut request),
+                    Command::Stop(mut request) => {
+                        request.respond(Err(reject_stop("busy", "ACP cancellation is already pending")));
+                    }
+                },
+            }
+        };
+        request.respond(match &outcome {
+            Ok(RunOutcome::Aborted) => Ok(()),
+            Ok(_) => Err(reject_stop(
+                "turn_finished",
+                "ACP prompt finished without cancellation",
+            )),
+            Err(_) => Err(CommandError::acceptance_unknown(
+                "ACP did not confirm cancellation; inspect agent status with waap agent get",
+            )),
+        });
+        outcome
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        let id = self.send_request(method, params).await?;
+        self.read_response(&mut Vec::new(), id, None).await
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> io::Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
             .await?;
-        let mut bytes = Vec::new();
+        Ok(id)
+    }
+
+    async fn read_response(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        id: u64,
+        session: Option<&str>,
+    ) -> io::Result<Value> {
         loop {
-            let frame = self.read_frame(&mut bytes).await?;
-            let Some(method) = frame.get("method") else {
-                return decode_response(frame, id);
-            };
-            self.handle_method(method, &frame, session).await?;
+            let frame = self.read_frame(bytes).await?;
+            if let Some(result) = self.handle_frame(frame, id, session).await? {
+                return Ok(result);
+            }
         }
     }
 
+    async fn handle_frame(
+        &mut self,
+        frame: Value,
+        id: u64,
+        session: Option<&str>,
+    ) -> io::Result<Option<Value>> {
+        let Some(method) = frame.get("method") else {
+            return decode_response(frame, id).map(Some);
+        };
+        self.handle_method(method, &frame, session).await?;
+        Ok(None)
+    }
+
     async fn read_frame(&mut self, bytes: &mut Vec<u8>) -> io::Result<Value> {
-        bytes.clear();
-        if self.reader.read_until(b'\n', bytes).await? == 0 {
+        // read_until retains partial bytes if a control command wins the select.
+        self.reader.read_until(b'\n', bytes).await?;
+        if bytes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "server stdout closed before response",
@@ -213,6 +295,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
                 error.column()
             ))
         })?;
+        bytes.clear();
         if frame["jsonrpc"] != "2.0" {
             return Err(invalid("expected a JSON-RPC 2.0 message"));
         }
@@ -255,6 +338,27 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin, O: AsyncWrite + Unpin> Clie
         self.writer.write_all(&bytes).await?;
         self.writer.flush().await
     }
+}
+
+fn decode_prompt_result(result: Value) -> io::Result<RunOutcome> {
+    match result["stopReason"].as_str() {
+        Some("cancelled") => Ok(RunOutcome::Aborted),
+        Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => {
+            Ok(RunOutcome::Completed)
+        }
+        _ => Err(invalid("expected an ACP v1 stopReason")),
+    }
+}
+
+fn reject_stop(code: &'static str, message: &str) -> CommandError {
+    CommandError::Rejected {
+        code,
+        message: message.into(),
+    }
+}
+
+fn reject_steer(request: &mut CommandRequest) {
+    request.respond(Err(CommandError::not_implemented("acp", "steer")));
 }
 
 fn encode_cwd_as_utf8(cwd: &Path) -> io::Result<&str> {
@@ -377,6 +481,102 @@ fn unsupported_config_category(category: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::io::{self as tokio_io, BufReader};
+    use tokio::sync::mpsc;
+
+    fn no_commands() -> Receiver<Command> {
+        mpsc::channel(1).1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_cancel_times_out_without_reporting_success() {
+        let (_server, reader) = tokio_io::duplex(1024);
+        let mut client = Client::new(BufReader::new(reader), Vec::new(), tokio_io::sink());
+        let (tx, commands) = mpsc::channel(1);
+        let (request, reply) = CommandRequest::new(Instant::now() + Duration::from_secs(1));
+        tx.send(Command::Stop(request)).await.unwrap();
+        let error = client.prompt("s", "text", commands).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(
+            reply.await.unwrap(),
+            Err(CommandError::AcceptanceUnknown { .. })
+        ));
+        assert!(String::from_utf8(client.writer)
+            .unwrap()
+            .contains("session/cancel"));
+    }
+
+    #[tokio::test]
+    async fn expired_stop_is_not_sent_to_the_server() {
+        let (mut server, reader) = tokio_io::duplex(1024);
+        let mut client = Client::new(BufReader::new(reader), Vec::new(), tokio_io::sink());
+        let (tx, commands) = mpsc::channel(1);
+        let (request, reply) = CommandRequest::new(Instant::now());
+        tx.send(Command::Stop(request)).await.unwrap();
+        let complete = async {
+            assert!(matches!(
+                reply.await.unwrap(),
+                Err(CommandError::Rejected {
+                    code: "timeout",
+                    ..
+                })
+            ));
+            server
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n",
+                )
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(client.prompt("s", "text", commands), complete);
+        assert_eq!(result.unwrap(), RunOutcome::Completed);
+        assert!(!String::from_utf8(client.writer)
+            .unwrap()
+            .contains("session/cancel"));
+    }
+
+    #[tokio::test]
+    async fn completed_prompt_takes_precedence_over_queued_stop() {
+        let (tx, commands) = mpsc::channel(1);
+        let (request, reply) = CommandRequest::new(Instant::now() + Duration::from_secs(1));
+        tx.send(Command::Stop(request)).await.unwrap();
+        let response = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n";
+        let mut client = Client::new(response.as_slice(), Vec::new(), tokio_io::sink());
+        assert_eq!(
+            client.prompt("s", "text", commands).await.unwrap(),
+            RunOutcome::Completed
+        );
+        assert!(reply.await.is_err());
+        assert!(!String::from_utf8(client.writer)
+            .unwrap()
+            .contains("session/cancel"));
+    }
+
+    #[tokio::test]
+    async fn failed_cancel_write_is_not_acknowledged() {
+        let (_server_output, reader) = tokio_io::duplex(1024);
+        let (server_input, writer) = tokio_io::duplex(1024);
+        let mut client = Client::new(BufReader::new(reader), writer, tokio_io::sink());
+        let (tx, commands) = mpsc::channel(1);
+        let disconnect = async {
+            let mut server_input = BufReader::new(server_input);
+            let mut prompt = String::new();
+            server_input.read_line(&mut prompt).await.unwrap();
+            assert!(prompt.contains("session/prompt"));
+            drop(server_input);
+            let (request, reply) = CommandRequest::new(Instant::now() + Duration::from_secs(1));
+            tx.send(Command::Stop(request)).await.unwrap();
+            assert!(matches!(
+                reply.await.unwrap(),
+                Err(CommandError::AcceptanceUnknown { .. })
+            ));
+        };
+        let (result, ()) = tokio::join!(client.prompt("s", "text", commands), disconnect);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(error.to_string().contains("session/cancel"));
+    }
 
     #[tokio::test]
     async fn requires_a_matching_well_formed_final_response() {
@@ -394,7 +594,7 @@ mod tests {
         ] {
             let input = format!("{frame}\n");
             let mut client = Client::new(input.as_bytes(), Vec::new(), Vec::new());
-            let error = client.prompt("s", "text").await.unwrap_err();
+            let error = client.prompt("s", "text", no_commands()).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{frame}: {error}");
             assert!(client.output.is_empty());
         }
@@ -425,7 +625,10 @@ mod tests {
             } else {
                 RunOutcome::Completed
             };
-            assert_eq!(client.prompt("s", "text").await.unwrap(), expected);
+            assert_eq!(
+                client.prompt("s", "text", no_commands()).await.unwrap(),
+                expected
+            );
         }
     }
 
@@ -433,7 +636,7 @@ mod tests {
     async fn an_unterminated_response_does_not_complete_the_turn() {
         let input = br#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#;
         let mut client = Client::new(input.as_slice(), Vec::new(), Vec::new());
-        let error = client.prompt("s", "text").await.unwrap_err();
+        let error = client.prompt("s", "text", no_commands()).await.unwrap_err();
         assert!(error.to_string().contains("unterminated"));
     }
 

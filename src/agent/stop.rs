@@ -961,11 +961,11 @@ mod tests {
     }
 
     #[test]
-    fn stale_socket_live_acp_and_runtime_errors_preserve_running_state() {
+    fn stale_sockets_and_runtime_errors_preserve_running_state() {
         use crate::agent::control::SocketPath;
         use crate::root::find_control_root_in;
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::{UnixDatagram, UnixListener};
+        use std::os::unix::net::UnixDatagram;
 
         let dir = tempdir().unwrap();
         let runtime = tempdir().unwrap();
@@ -1029,17 +1029,7 @@ mod tests {
                 Some(&id),
             )
             .unwrap_err();
-            if system == "acp" {
-                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-                assert!(
-                    error
-                        .to_string()
-                        .contains("interrupt the owning invocation"),
-                    "{error}"
-                );
-            } else {
-                assert!(error.to_string().contains("stale endpoint"), "{error}");
-            }
+            assert!(error.to_string().contains("stale endpoint"), "{error}");
             assert_eq!(
                 fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
                 before
@@ -1055,17 +1045,7 @@ mod tests {
                 Some(&id),
             )
             .unwrap_err();
-            if system == "acp" {
-                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-                assert!(
-                    error
-                        .to_string()
-                        .contains("interrupt the owning invocation"),
-                    "{error}"
-                );
-            } else {
-                assert!(error.to_string().contains("cannot connect"), "{error}");
-            }
+            assert!(error.to_string().contains("cannot connect"), "{error}");
             assert_eq!(
                 fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
                 before
@@ -1087,29 +1067,6 @@ mod tests {
                 fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
                 before
             );
-
-            // Live ACP socket retains unsupported active-stop error.
-            if system == "acp" {
-                let _listener = UnixListener::bind(socket_path.as_path()).unwrap();
-                let error = super::stop_agents_with_systems(
-                    dir.path(),
-                    Ok(find_control_root_in(dir.path(), Some(runtime.path().as_os_str())).unwrap()),
-                    Some(&id),
-                )
-                .unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-                assert!(
-                    error
-                        .to_string()
-                        .contains("interrupt the owning invocation"),
-                    "{error}"
-                );
-                assert_eq!(
-                    fs::read(dir.path().join(format!("agents/{id}/agent.md"))).unwrap(),
-                    before
-                );
-                fs::remove_file(socket_path.as_path()).unwrap();
-            }
         }
     }
 
